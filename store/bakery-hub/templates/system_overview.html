@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>システム概要 | Bakery Hub</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='system_overview_implementation.css') }}">
     <script src="{{ url_for('static', filename='system_overview.js') }}" defer></script>
     <script src="{{ url_for('static', filename='system_overview_scrubber.js') }}" defer></script>
 {% include "_pwa_head.html" %}
@@ -76,6 +77,7 @@
 <dt>スタッフ・シフト・予定・メモ・タスク</dt><dd>出勤予定と日々の仕事を共有し、ホームから次の予定へ進めます。v3.2 Guestのスタッフ・シフトは本番未公開です。</dd>
 <dt>天気・ニュース・AI分析</dt><dd>天気や関連ニュースを確認し、必要なときに売上データに基づくAIアドバイスを依頼できます。取得設定・利用制限があり、AIの回答は判断の参考です。Puoppo連携は別サービスで、初期状態では無効です。</dd>
 </dl>
+<p><a href="#implementation">実装を読む：商品・レジ・集計・店舗運営</a></p>
 <p>利用できる業務画面は、ログイン後のメニューから開けます。未公開機能をこのページから有効にすることはありません。</p>
 </section>
 <section class="overview-section" id="architecture" data-overview-chapter="3">
@@ -87,6 +89,7 @@
 <li><strong>↕ SQLAlchemyを通して読み書き</strong><span>③ PostgreSQLが商品や売上を保存します。通常のpytestではSQLiteも使います。</span></li>
 </ol>
 <p class="overview-note">外部サービス：サーバーが天気・公開RSSを取得し、利用者の操作に応じてGemini APIへ分析を依頼します。この概要ページは業務データの取得やAI実行を行いません。</p>
+{% include "_system_overview_implementation.html" %}
 </section>
 <section class="overview-section" id="safety" data-overview-chapter="4">
 <h2 tabindex="-1">4. 安全性と設計上の工夫</h2>

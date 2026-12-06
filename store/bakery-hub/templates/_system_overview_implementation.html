@@ -1,0 +1,32 @@
+<div id="implementation">
+<h3>実装を読む</h3>
+<p class="overview-note">コード照合日：2026年12月6日。対象は
+<a href="https://github.com/tosane932/tosane-works/tree/e65f31fe53af1716eae992a8619dd7b1c464a4aa/store/bakery-hub"><code>e65f31fe53af1716eae992a8619dd7b1c464a4aa</code></a>。
+ここで示すのはリポジトリの実装です。公開状態には上の記録を参照してください。</p>
+
+<h4>商品登録から会計・分析まで</h4>
+<ol class="overview-flow">
+<li><strong>販売する商品を登録する</strong><span><code>register_product_routes.py</code> の <code>create()</code> がフォームを受け、<code>register_products.py</code> の <code>create_custom_product()</code> が値を検証して <code>RegisterProduct</code> を作ります。従来の商品一覧は <code>app.py</code> の <code>product_catalog()</code> が担当し、旧日次売上の <code>Product</code> と新レジ用の <code>RegisterProduct</code> は別々のモデルです。</span></li>
+<li><strong>商品を選んで会計を送る</strong><span><code>templates/register.html</code> と <code>static/register.js</code> が画面を担当します。<code>POST /api/register/transactions</code> で <code>create_transaction()</code> が商品ID、数量、表示価格、営業日などを受け、可否・書式を確認してサービスへ渡します。</span></li>
+<li><strong>サーバーで金額を計算し、会計と明細を保存する</strong><span><code>register_service.py</code> の <code>save_register_transaction()</code> が認可済みDataset内の商品を読み直します。販売と返金は別会計で、返金には負の数量と確認が必要です。<code>models.py</code> の <code>RegisterTransaction</code> と <code>RegisterTransactionLine</code> を同じトランザクションで保存し、ルートが会計IDや合計をJSONで返します。価格や営業日が変わったときは409を返します。</span></li>
+<li><strong>期間で集計して表示する</strong><span>統合集計を使う場合は <code>register_sales_aggregation.py</code> の <code>aggregate_sales()</code> が切替日を境に旧日次売上とレジ会計を扱います。<code>register_sales_view.py</code> の <code>dashboard_payload()</code> が表示用に整え、<code>app.py</code> の <code>dashboard()</code> が <code>templates/dashboard.html</code> に渡します。期間の変更では <code>api_dashboard_data()</code> からJSONを返します。</span></li>
+<li><strong>必要なときにAIへ依頼する</strong><span><code>POST /api/ai-advice</code> から <code>app.py</code> の <code>api_ai_advice()</code> に入り、同じDatasetと期間の売上をもとに <code>_generate_ai_advice()</code> へ渡します。ダッシュボードを開いた段階では案内文を表示し、詳しい助言の依頼は別操作です。</span></li>
+</ol>
+
+<p><strong>実コードの抜粋</strong> <a href="https://github.com/tosane932/tosane-works/blob/e65f31fe53af1716eae992a8619dd7b1c464a4aa/store/bakery-hub/register_service.py#L183-L187"><code>register_service.py</code> の <code>save_register_transaction()</code></a></p>
+<pre class="overview-source"><code>        owner = _lock_dataset(dataset)
+        previous = _existing(owner.id, key, digest)
+        if previous is not None:
+            db.session.commit()
+            return previous</code></pre>
+<p>会計キーと内容を照合し、同じ会計なら保存済みの結果を返します。ここで関数を抜けるため、新規保存へ進みません。キーの扱いを変えると、再送・競合時の動作と回帰テストに影響します。</p>
+
+<h4>店舗運営の処理をたどる</h4>
+<dl class="overview-guide-features">
+<dt>ホーム・カレンダー</dt><dd><code>app.py:home()</code> と <code>shop_schedules.py:daily_schedules()</code> を起点に、日付とDatasetで予定を絞ります。予定登録・編集は <code>ShopSchedule</code> を更新します。終了時刻の条件を変えるなら、フォーム検証とDB制約を照合します。</dd>
+<dt>メモ帳</dt><dd><code>static/shop_memos.js</code> から <code>shop_memos.py:autosave_new_memo()</code> に本文が届きます。入力を検証し、タイトルを導出して <code>ShopMemo</code> を保存します。成功時は201とJSONを返し、DBエラーはロールバックします。ゴミ箱への移動と完全削除は別の操作です。</dd>
+<dt>ToDo</dt><dd><code>shop_tasks.py:set_completion()</code> は希望する完了状態を受け、認可された <code>ShopTask</code> の状態を更新します。同じ完了状態を再送しても完了時刻を更新しません。成功時はJSONまたは303を返します。</dd>
+<dt>仕込み・廃棄</dt><dd><code>production_prep.py:required_ingredients()</code> がレシピと予定数から材料量を計算します。<code>waste_records.py:save()</code> は日付・商品ごとに実製造数と廃棄数を保存し、廃棄数が実製造数を超える場合に確認を求めます。<code>None</code> と <code>0</code> は別の値です。</dd>
+<dt>スタッフ・シフト</dt><dd><code>shop_staff_shifts.py:shift_payload()</code> が日付・勤務区分・時刻を検証し、<code>save_shift()</code> が保存します。<code>ShopStaff</code> は名簿、<code>ShopShift</code> は勤務予定です。勤務予定はホームでも使うため、日付や状態の変更は両方の表示に影響します。</dd>
+</dl>
+</div>

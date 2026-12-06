@@ -1,0 +1,12 @@
+.system-overview-page #implementation {
+    scroll-margin-top: 7rem;
+}
+
+.system-overview-page .overview-source {
+    overflow-x: auto;
+    padding: 1rem;
+    border: 1px solid currentColor;
+    border-radius: .5rem;
+    line-height: 1.55;
+    tab-size: 4;
+}
