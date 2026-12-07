@@ -109,7 +109,7 @@ test('same app metadata preserves register worker scope and an unsynced receipt 
     await page.locator('.product-tile', {hasText:'検証クロワッサン'}).locator('.add-one').click();
     await enterCash(page, '200');
     await page.locator('#complete-checkout').click();
-    await expect(page.locator('#sync-state')).toContainText('未同期');
+    await expect(page.locator('#sync-state')).toContainText('端末に記録済み・サーバー反映未確認 1件（通信後に再送）');
     const readQueue = () => page.evaluate(async () => {
         const database = await new Promise((resolve, reject) => {
             const open = indexedDB.open('bakery-hub-register-v3', 2);
