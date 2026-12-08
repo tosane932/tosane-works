@@ -16,6 +16,7 @@ import psycopg2
 import pytest
 
 import production_backup_guard as guard
+from recovery import SOURCE_QUERY
 from test_production_backup_offline import approved
 
 
@@ -90,6 +91,16 @@ def test_encrypted_stream_backup_verify_and_isolated_restore(monkeypatch, tmp_pa
     monkeypatch.setenv("PGSERVICEFILE", str(service))
     monkeypatch.setenv("PGPASSFILE", str(password))
     monkeypatch.delenv("PGPASSWORD", raising=False)
+
+    identity_check = json.loads(guard.run(
+        "psql", "-X", "-w", "-Aqt", "-v", "ON_ERROR_STOP=1",
+        "--dbname", "service=ci_backup_source", "-c", SOURCE_QUERY,
+    ))
+    assert identity_check["database"] == "sales_data_app_test"
+    assert identity_check["address"] == "127.0.0.1"
+    assert identity_check["postgres_major"] == 18
+    assert identity_check["revision"] == "synthetic-only"
+    assert identity_check["tls"] is False
 
     backup_dir = tmp_path / "BakeryHub-Backup" / "database"
     backup_dir.mkdir(parents=True, mode=0o700)

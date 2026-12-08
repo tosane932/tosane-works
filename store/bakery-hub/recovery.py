@@ -1,0 +1,445 @@
+"""Bakery Hub Recovery のバックアップ処理。画面表示と承認の入力は呼出側で行う。"""
+
+import configparser
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+from datetime import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from zoneinfo import ZoneInfo
+
+import production_backup_guard as guard
+
+
+GUARD_SCRIPT = Path(guard.__file__).resolve()
+JST = ZoneInfo("Asia/Tokyo")
+RENDER_HOST = re.compile(r"(dpg-[a-z0-9]+-[a-z0-9]+)\.[a-z0-9-]+-postgres\.render\.com")
+SHA256 = re.compile(r"[a-f0-9]{64}")
+BACKUP_OUTPUT = re.compile(r"ENCRYPTED: (.+); size=(\d+) bytes; SHA-256=([a-f0-9]{64}); .+")
+IDENTITY_NAME = "bakeryhub-age-identity.txt"
+RECIPIENT_NAME = "bakeryhub-age-recipient.txt"
+RECORD_SUFFIX = ".source.json"
+SOURCE_QUERY = """
+BEGIN READ ONLY;
+SELECT json_build_object(
+    'database', current_database(),
+    'address', host(inet_server_addr()),
+    'port', inet_server_port(),
+    'postgres_major', current_setting('server_version_num')::integer / 10000,
+    'revision', (SELECT version_num FROM public.alembic_version),
+    'tls', (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()),
+    'observed_at', statement_timestamp()
+);
+COMMIT;
+"""
+
+
+@dataclass(frozen=True)
+class Settings:
+    config: Path
+    usb: Path
+
+    @classmethod
+    def for_g580(cls):
+        return cls(Path.home() / ".config/bakeryhub", Path("/media/tosane/BakeryHub-Key"))
+
+    @property
+    def approval(self):
+        return self.config / "recovery-source.json"
+
+
+@dataclass(frozen=True)
+class Source:
+    service: str
+    database: str
+    host: str
+    render_id: str
+    config_sha256: str
+
+
+@dataclass(frozen=True)
+class BackupResult:
+    backup_id: str
+
+
+class RecoveryError(Exception):
+    def __init__(self, code, message, remedy, backup_id=None):
+        super().__init__(message)
+        self.code = code
+        self.remedy = remedy
+        self.backup_id = backup_id
+
+
+def now():
+    return datetime.now(JST).isoformat(timespec="seconds")
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+
+
+def read_private_json(path):
+    path = guard.private_file(path)
+    if path.stat().st_size > 64 * 1024:
+        raise ValueError("Recovery metadata is too large")
+    return json.loads(path.read_bytes())
+
+
+def save_private_json(path, payload, *, replace=False):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".recovery-", delete=False) as sink:
+        temp = Path(sink.name)
+        try:
+            sink.write(json_bytes(payload))
+            sink.flush()
+            os.fsync(sink.fileno())
+            if replace:
+                os.replace(temp, path)
+            else:
+                os.link(temp, path)
+            sync_directory(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def source_configuration(settings, service):
+    try:
+        guard.private_directory(settings.config)
+        path = guard.private_file(settings.config / "pg_service.conf")
+        guard.private_file(settings.config / "pgpass")
+        config = configparser.ConfigParser(interpolation=None)
+        with path.open(encoding="utf-8") as stream:
+            config.read_file(stream)
+        if config.defaults() or not guard.SERVICE.fullmatch(service):
+            raise ValueError
+        record = dict(config[service])
+        host = record.get("host", "")
+        match = RENDER_HOST.fullmatch(host)
+        database = record.get("dbname", "")
+        if not match or not guard.DATABASE.fullmatch(database) or not record.get("user"):
+            raise ValueError
+        if (record.get("port", "5432") != "5432" or record.get("sslmode") != "verify-full"
+                or record.keys() & {"password", "passfile", "service", "hostaddr"}
+                or record.get("options", "-c default_transaction_read_only=on")
+                != "-c default_transaction_read_only=on"
+                or any("\n" in value or "\r" in value for value in record.values())):
+            raise ValueError
+        record["options"] = "-c default_transaction_read_only=on"
+    except (OSError, KeyError, ValueError, configparser.Error):
+        raise RecoveryError(
+            "source_config", "接続設定から有効なRender PostgreSQLを特定できません。",
+            "pg_service.conf と pgpass の権限、service名、外部ホスト、sslmode=verify-full を確認してください。",
+        ) from None
+    digest = hashlib.sha256(json_bytes(record)).hexdigest()
+    return Source(service, database, host, match.group(1), digest), record
+
+
+def inspect_source(settings, service):
+    """承認画面に表示できる、資格情報を含まない候補を返す。"""
+    return source_configuration(settings, service)[0]
+
+
+def approve_source(settings, source, confirmation):
+    """管理画面での人による照合後にだけ、既存設定をローカルで承認する。"""
+    actual = inspect_source(settings, source.service)
+    if confirmation != source.database or actual != source:
+        raise RecoveryError("source_approval", "取得元を承認できません。",
+                            "表示したDB名とRenderのWeb接続先を確認し、承認をやり直してください。")
+    if settings.approval.exists() or settings.approval.is_symlink():
+        guard.private_file(settings.approval)
+    save_private_json(settings.approval, {"source": vars(source), "approved_at": now()},
+                      replace=True)
+
+
+@contextmanager
+def approved_connection(settings):
+    try:
+        approval = read_private_json(settings.approval)
+        source = Source(**approval["source"])
+        approved_at = datetime.fromisoformat(approval["approved_at"])
+        if approved_at.utcoffset() is None:
+            raise ValueError
+    except (OSError, KeyError, ValueError, TypeError):
+        raise RecoveryError("source_approval", "承認済みの取得元がありません。",
+                            "Render管理画面で接続先を照合し、approve-source を実行してください。") from None
+    actual, record = source_configuration(settings, source.service)
+    if source != actual:
+        raise RecoveryError("source_changed", "承認後に取得元の接続設定が変わりました。",
+                            "Render管理画面で現在の接続先を確認し、approve-source で再承認してください。")
+    # この取得中だけ検証済みの設定を固定する。パスワードは既存の pgpass を使う。
+    config = configparser.ConfigParser(interpolation=None)
+    config[source.service] = record
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=settings.config,
+                                     prefix=".recovery-service-") as service:
+        config.write(service)
+        service.flush()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
+        env.update(PGSERVICEFILE=service.name, PGPASSFILE=str(settings.config / "pgpass"),
+                   PGCONNECT_TIMEOUT="10", PGSSLROOTCERT="/etc/ssl/certs/ca-certificates.crt")
+        yield source, approval["approved_at"], env
+
+
+def run(command, *, env=None, timeout):
+    # タイムアウトと中断で既存ガードの子（pg_dump / age 等）も終了させる。
+    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, start_new_session=True) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+        return output.strip()
+
+
+def live_identity(source, env):
+    try:
+        output = run(["psql", "-X", "-w", "-Aqt", "-v", "ON_ERROR_STOP=1",
+                      "--dbname", f"service={source.service}", "-c", SOURCE_QUERY],
+                     env=env, timeout=25)
+        data = json.loads(output)
+        if (data["database"] != source.database or data["postgres_major"] != 18
+                or data["tls"] is not True or not data["address"] or not data["port"]
+                or not data["revision"]):
+            raise ValueError
+        return data
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        raise RecoveryError("source_connection", "取得元のDB名・TLS・PG18・Alembicを確認できません。",
+                            "Renderの稼働状況、G580の許可IP、CA証明書、DBの読み取り権限を確認してください。") from None
+
+
+@contextmanager
+def exclusive_backup(folder):
+    with open(folder / ".recovery.lock", "a", opener=lambda p, flags:
+              os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)) as lock:
+        guard.private_file(Path(lock.name))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RecoveryError("busy", "別のバックアップ処理が進行中です。",
+                                "先の処理が終了してから再実行してください。") from None
+        yield
+
+
+def acquire(settings, folder, notify):
+    with approved_connection(settings) as (source, approved_at, env):
+        before = live_identity(source, env)
+        notify("source_checked", None)
+        start = now()
+        try:
+            output = run([sys.executable, str(GUARD_SCRIPT), "backup-encrypted",
+                          "--source-service", source.service, "--source-database", source.database,
+                          "--confirm-source", source.database, "--web-db-match-confirmed",
+                          "--recipient-file", str(folder.parent / "keys" / RECIPIENT_NAME)],
+                         env=env, timeout=900)
+            match = BACKUP_OUTPUT.fullmatch(output)
+            if not match:
+                raise ValueError
+            path, size, digest = match.groups()
+            archive = Path(path)
+            if (archive.parent != folder or not guard.ENCRYPTED_NAME.fullmatch(archive.name)
+                    or guard.private_file(archive).stat().st_size != int(size)
+                    or int(size) <= 0):
+                raise ValueError
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RecoveryError("dump", "暗号化取得の完了を確認できません。",
+                                "接続、保存先の権限・空き容量、pg_dump 18、age公開鍵を確認してください。") from None
+        try:
+            after = live_identity(source, env)
+            checks = ("database", "address", "port", "postgres_major", "revision")
+            if any(before[key] != after[key] for key in checks):
+                raise ValueError
+        except (RecoveryError, KeyError, ValueError):
+            raise RecoveryError("source_unconfirmed", "暗号化原本の取得後に取得元の一致を確認できません。",
+                                "G580の原本を保持し、接続先を確認してから新たに取得してください。") from None
+    record = {"version": 1, "backup_id": archive.name, "size": int(size), "sha256": digest,
+              "service": source.service, "host": source.host, "render_id": source.render_id,
+              "approval_at": approved_at, "started_at": start, "finished_at": now(),
+              "before": before, "after": after}
+    receipt = folder / (archive.name + RECORD_SUFFIX)
+    try:
+        save_private_json(receipt, record)
+    except OSError:
+        raise RecoveryError("record", "暗号化原本は残りましたが、取得元記録を保存できません。",
+                            "G580の空き容量と権限を確認し、原本を保持してください。") from None
+    notify("captured", archive.name)
+    return archive, receipt, record
+
+
+def existing(folder, backup_id):
+    if backup_id is None:
+        receipts = sorted(folder.glob("*.dump.age" + RECORD_SUFFIX))
+        backup_id = receipts[-1].name.removesuffix(RECORD_SUFFIX) if receipts else ""
+    if not guard.ENCRYPTED_NAME.fullmatch(backup_id):
+        raise RecoveryError("archive_id", "再開できるバックアップが見つかりません。",
+                            "Phase 1で取得したバックアップIDを確認してください。")
+    archive = folder / backup_id
+    receipt = folder / (backup_id + RECORD_SUFFIX)
+    try:
+        record = read_private_json(receipt)
+        if (record["version"] != 1 or record["backup_id"] != backup_id
+                or not SHA256.fullmatch(record["sha256"]) or type(record["size"]) is not int
+                or record["size"] <= 0 or guard.private_file(archive).stat().st_size != record["size"]):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RecoveryError("archive_record", "原本と取得元記録を確認できません。",
+                            "G580の暗号化原本と取得元記録を同じ世代で照合してください。") from None
+    return archive, receipt, record
+
+
+def open_directory(name, *, parent=None):
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
+@contextmanager
+def mounted_usb(path, folder):
+    if not os.path.ismount(path):
+        raise RecoveryError("usb_missing", "BakeryHub-Keyが接続・アンロックされていません。",
+                            "既存の暗号化USBを接続し、アンロックしてください。")
+    fd = open_directory(path)
+    try:
+        device = os.fstat(fd).st_dev
+        if (not os.path.ismount(path) or path.stat().st_dev != device
+                or device == folder.stat().st_dev):
+            raise RecoveryError("usb_device", "USBとG580の保存先を区別できません。",
+                                "BakeryHub-Keyのマウント状態を確認してください。")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def hash_at(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Backup copy is not a regular file")
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def publish_copy(directory, temporary, name):
+    # Linux の同一ディレクトリ内で、名前が競合した場合も原子的に上書きを拒否する。
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint]
+    if rename(directory, os.fsencode(temporary), directory, os.fsencode(name), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def copy_checked(path, directory, expected):
+    try:
+        current = hash_at(directory, path.name)
+    except FileNotFoundError:
+        current = None
+    if current is not None:
+        if current != expected:
+            raise FileExistsError(errno.EEXIST, "Conflicting copy")
+        return
+    temporary = f".recovery-{os.urandom(10).hex()}.partial"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as sink, path.open("rb") as source:
+            shutil.copyfileobj(source, sink)
+            sink.flush()
+            os.fsync(sink.fileno())
+        if hash_at(directory, temporary) != expected:
+            raise ValueError("Copy checksum differs")
+        publish_copy(directory, temporary, path.name)
+        if hash_at(directory, path.name) != expected:
+            raise ValueError("Published copy checksum differs")
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+def verify_and_copy(settings, folder, archive, receipt, record, notify):
+    try:
+        with mounted_usb(settings.usb, folder) as usb:
+            # 保持中のFD経由で鍵を開く。途中でUSBが外れた場合も別の媒体に切り替えない。
+            keys = open_directory("keys", parent=usb)
+            try:
+                if os.fstat(keys).st_dev != os.fstat(usb).st_dev:
+                    raise ValueError("Key folder is another filesystem")
+                identity = guard.private_file(Path(f"/proc/{os.getpid()}/fd/{keys}") / IDENTITY_NAME)
+                run([sys.executable, str(GUARD_SCRIPT), "verify-encrypted",
+                     "--identity-file", str(identity), "--sha256", record["sha256"], str(archive)],
+                    timeout=900)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise RecoveryError("archive_verify", "原本のSHA-256または完全復号を確認できません。",
+                                    "鍵ファイル、暗号文、pg_restore 18とageを確認してください。") from None
+            finally:
+                os.close(keys)
+            notify("verified", archive.name)
+            backups = open_directory("backups", parent=usb)
+            try:
+                destination = open_directory("database", parent=backups)
+                try:
+                    if os.fstat(destination).st_dev != os.fstat(usb).st_dev:
+                        raise ValueError
+                    with receipt.open("rb") as file:
+                        record_sha = hashlib.file_digest(file, "sha256").hexdigest()
+                    copy_checked(archive, destination, record["sha256"])
+                    copy_checked(receipt, destination, record_sha)
+                    os.fsync(destination)
+                finally:
+                    os.close(destination)
+            finally:
+                os.close(backups)
+    except RecoveryError as error:
+        error.backup_id = archive.name
+        raise
+    except FileExistsError:
+        raise RecoveryError("copy_conflict", "USBに内容が違う同名ファイルがあります。",
+                            "USBの既存ファイルを保持し、対象の世代を確認してください。", archive.name) from None
+    except (OSError, ValueError):
+        raise RecoveryError("usb_copy", "USBへのコピーまたは再読取照合が完了しませんでした。",
+                            "USBの接続、空き容量、backups/database の権限を確認してください。", archive.name) from None
+    notify("copied", archive.name)
+    return BackupResult(archive.name)
+
+
+def run_backup(settings, *, resume=False, backup_id=None, notify=None):
+    """通常取得または検証とコピーだけの再開。結果・進捗・失敗理由を呼出側に返す。"""
+    if notify is None:
+        def notify(stage, backup_id):
+            pass
+    try:
+        folder = guard.backup_directory()
+        with exclusive_backup(folder):
+            if resume:
+                archive, receipt, record = existing(folder, backup_id)
+            else:
+                archive, receipt, record = acquire(settings, folder, notify)
+            return verify_and_copy(settings, folder, archive, receipt, record, notify)
+    except RecoveryError:
+        raise
+    except (OSError, ValueError):
+        raise RecoveryError("local_storage", "G580の保護された保存先を使用できません。",
+                            "BakeryHub-Backup の所有者、権限、空き容量を確認してください。") from None
