@@ -5,8 +5,8 @@ credentials, production data, plaintext dump file, or GitHub artifact is used.
 """
 
 from argparse import Namespace
-import json
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -77,6 +77,10 @@ def test_encrypted_stream_backup_verify_and_isolated_restore(monkeypatch, tmp_pa
             cursor.execute("INSERT INTO alembic_version VALUES ('synthetic-only')")
     with _connection(source_port, "sales_data_app_test") as source:
         expected = _snapshot(source)
+        with source.cursor() as cursor:
+            # Docker publishes a loopback port, but PostgreSQL sees its container address.
+            cursor.execute("SELECT host(inet_server_addr()), inet_server_port()")
+            expected_address, expected_port = cursor.fetchone()
 
     service = tmp_path / "pg_service.conf"
     service.write_text("[ci_backup_source]\nhost=127.0.0.1\nport=5432\n"
@@ -97,7 +101,8 @@ def test_encrypted_stream_backup_verify_and_isolated_restore(monkeypatch, tmp_pa
         "--dbname", "service=ci_backup_source", "-c", SOURCE_QUERY,
     ))
     assert identity_check["database"] == "sales_data_app_test"
-    assert identity_check["address"] == "127.0.0.1"
+    assert identity_check["address"] == expected_address
+    assert identity_check["port"] == expected_port
     assert identity_check["postgres_major"] == 18
     assert identity_check["revision"] == "synthetic-only"
     assert identity_check["tls"] is False
