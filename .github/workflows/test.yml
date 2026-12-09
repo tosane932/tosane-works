@@ -267,7 +267,7 @@ jobs:
           done
 
   encrypted-backup:
-    if: github.event_name == 'pull_request' && (github.head_ref == 'ops/v3-g580-encrypted-db-backup' || github.head_ref == 'ops/v3-phase3c-restore-verification' || github.head_ref == 'ops/v3.1-phase3f-offline-restore-guard' || github.head_ref == 'feature/bakery-hub-recovery-phase1')
+    if: github.event_name == 'pull_request' && (github.head_ref == 'ops/v3-g580-encrypted-db-backup' || github.head_ref == 'ops/v3-phase3c-restore-verification' || github.head_ref == 'ops/v3.1-phase3f-offline-restore-guard' || startsWith(github.head_ref, 'feature/bakery-hub-recovery-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -321,6 +321,14 @@ jobs:
           age --version
       - name: Targeted age streaming and safety tests only
         run: pytest tests/test_production_backup_guard.py tests/test_production_backup_offline.py tests/test_production_backup_encrypted_postgresql.py tests/test_recovery.py -v
+      - name: Verify the Tkinter operator workflow and launcher with synthetic data
+        if: startsWith(github.head_ref, 'feature/bakery-hub-recovery-')
+        env:
+          RECOVERY_DESKTOP_SYNTHETIC_TEST: "1"
+        run: |
+          sudo apt-get install -y xvfb xauth desktop-file-utils
+          desktop-file-validate ops/desktop/bakeryhub-recovery.desktop
+          xvfb-run -a pytest tests/test_recovery_gui.py -v
       - name: Phase 3C isolated schema and read-only SQL only
         if: github.head_ref == 'ops/v3-phase3c-restore-verification'
         run: pytest tests/test_g580_restore_verification_postgresql.py -v

@@ -132,7 +132,7 @@ def test_usb_absent_keeps_backup_and_resume_does_not_contact_source(setup, monke
         yield
 
     monkeypatch.setattr(recovery, "mounted_usb", absent)
-    monkeypatch.setattr(recovery.Settings, "for_g580", lambda: setup.settings)
+    monkeypatch.setattr(recovery.Settings, "for_g580", lambda config=None: setup.settings)
     assert recovery_cli.main(["backup"]) == 2
     assert "原本はG580に保存されています" in capsys.readouterr().err
     assert (setup.folder / ARCHIVE).is_file()
@@ -155,6 +155,69 @@ def test_missing_approval_and_changed_connection_fail_before_db_call(setup, monk
     with pytest.raises(recovery.RecoveryError, match="接続設定が変わりました"):
         recovery.run_backup(setup.settings)
     assert approve(setup).render_id == "dpg-next-a"
+
+
+def test_cli_config_dir_reuses_files_and_approval_in_place(setup, monkeypatch):
+    pass_file = setup.settings.config / "pgpass"
+    before = setup.service.read_bytes(), pass_file.read_bytes(), pass_file.stat().st_ino
+    monkeypatch.setattr("builtins.input", lambda prompt: "bakery_test")
+    args = ["--config-dir", str(setup.settings.config)]
+    assert recovery_cli.main(args + ["approve-source", SERVICE]) == 0
+    assert setup.settings.approval.is_file()
+    assert recovery.approved_source(recovery.Settings.for_g580(setup.settings.config)).service == SERVICE
+    calls = fake_tools(setup, monkeypatch)
+    mounted = recovery.mounted_usb
+
+    def synthetic_usb(requested, folder):
+        assert requested == Path("/media/tosane/BakeryHub-Key")
+        return mounted(setup.settings.usb, folder)
+
+    monkeypatch.setattr(recovery, "mounted_usb", synthetic_usb)
+    assert recovery_cli.main(args + ["backup"]) == 0
+    assert calls == ["identity", "acquire", "identity", "verify"]
+    assert (setup.service.read_bytes(), pass_file.read_bytes(), pass_file.stat().st_ino) == before
+
+
+@pytest.mark.parametrize("unsafe_dir", ["link", "shared"])
+def test_explicit_config_dir_still_requires_an_owned_private_directory(setup, unsafe_dir, monkeypatch):
+    directory = setup.settings.config
+    if unsafe_dir == "link":
+        link = directory.with_name("linked")
+        link.symlink_to(directory, target_is_directory=True)
+        directory = link
+    else:
+        directory.chmod(0o755)
+    monkeypatch.setattr(recovery, "run", lambda *args, **kwargs: pytest.fail("unexpected DB request"))
+    assert recovery_cli.main(["--config-dir", str(directory), "approve-source", SERVICE]) == 1
+    assert not setup.settings.approval.exists()
+
+
+def test_displayed_source_must_still_match_even_after_external_reapproval(setup, monkeypatch):
+    displayed = approve(setup)
+    assert recovery.approved_source(setup.settings) == displayed
+    assert not list(setup.settings.config.glob(".recovery-service-*"))
+    setup.service.write_text(setup.service.read_text().replace(HOST, HOST.replace("synthetic", "next")))
+    assert approve(setup) != displayed
+    monkeypatch.setattr(recovery, "run", lambda *args, **kwargs: pytest.fail("unexpected DB request"))
+    with pytest.raises(recovery.RecoveryError, match="画面表示後"):
+        recovery.run_backup(setup.settings, expected_source=displayed)
+
+
+def test_backup_catalog_uses_receipt_dates_and_excludes_incomplete_pairs(setup, monkeypatch):
+    approve(setup)
+    fake_tools(setup, monkeypatch)
+    recovery.run_backup(setup.settings)
+    original = setup.folder / (ARCHIVE + recovery.RECORD_SUFFIX)
+    older_id = ARCHIVE.replace("030000", "040000")
+    (setup.folder / older_id).write_bytes((setup.folder / ARCHIVE).read_bytes())
+    (setup.folder / older_id).chmod(0o600)
+    older = json.loads(original.read_bytes()) | {"backup_id": older_id, "finished_at": "2026-12-08T11:00:00Z"}
+    recovery.save_private_json(setup.folder / (older_id + recovery.RECORD_SUFFIX), older)
+    bad_id = ARCHIVE.replace("030000", "050000")
+    recovery.save_private_json(setup.folder / (bad_id + recovery.RECORD_SUFFIX), older | {"backup_id": bad_id})
+    newest, previous = recovery.backup_catalog()
+    assert (newest.backup_id, previous.backup_id) == (ARCHIVE, older_id)
+    assert previous.acquired_at.isoformat() == "2026-12-08T20:00:00+09:00"
 
 
 @pytest.mark.parametrize("edit", ["sslmode=require", "sslmode=disable", "hostaddr=192.0.2.11",

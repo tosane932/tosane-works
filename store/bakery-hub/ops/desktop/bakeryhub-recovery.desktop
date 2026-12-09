@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bakery Hub Recovery
+Comment=暗号化バックアップの取得・検証・USB保存
+Exec=/usr/bin/python3 /home/tosane/tosane-works/store/bakery-hub/recovery_gui.py
+Icon=drive-removable-media
+Terminal=false
+Categories=Utility;Archiving;

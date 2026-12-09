@@ -6,21 +6,14 @@ import sys
 import recovery
 
 
-PROGRESS = {
-    "source_checked": "取得元を確認しました。",
-    "captured": "暗号化原本と取得元記録をG580に保存しました。",
-    "verified": "SHA-256と完全復号を確認しました。",
-    "copied": "USBへ保存し、原本と取得元記録の再読取照合が一致しました。",
-}
-
-
 def show_progress(stage, backup_id):
     suffix = f"（{backup_id}）" if backup_id else ""
-    print(PROGRESS[stage] + suffix, flush=True)
+    print(recovery.PROGRESS[stage] + suffix, flush=True)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Bakery Hub Recovery — 店長の困りごとを、シンプルに解決。")
+    parser.add_argument("--config-dir", metavar="ディレクトリ", help="既存の接続設定・取得元承認の保存先")
     commands = parser.add_subparsers(dest="command", required=True)
     approve = commands.add_parser("approve-source", help="管理画面で照合した取得元を登録")
     approve.add_argument("service", help="既存pg_service.confのservice名")
@@ -28,8 +21,8 @@ def main(argv=None):
     resume = commands.add_parser("resume", help="G580の原本から完全復号とUSB保存を再開")
     resume.add_argument("backup_id", nargs="?", help="省略時は最新の記録から再開")
     args = parser.parse_args(argv)
-    settings = recovery.Settings.for_g580()
     try:
+        settings = recovery.Settings.for_g580(args.config_dir)
         if args.command == "approve-source":
             source = recovery.inspect_source(settings, args.service)
             print(f"取得元候補　DB名 {source.database} ／ Render ID {source.render_id}")
