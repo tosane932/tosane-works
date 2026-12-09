@@ -56,6 +56,13 @@ def fake_tools(setup, monkeypatch, *, post_change=False):
         "observed_at": "2026-12-09T03:00:00+09:00",
     }
 
+    @contextmanager
+    def snapshot(service, env, run):
+        yield "00000003-0000001B-1", {"algorithm": recovery.recovery_snapshot.ALGORITHM,
+                                    "revision": "synthetic", "objects": {}, "orphans": [],
+                                    "tables": [{"schema": "public", "name": "datasets", "rows": 1,
+                                                "sha256": "a" * 64}]}
+
     def run(command, *, env=None, timeout):
         if command[0] == "psql":
             calls.append("identity")
@@ -70,6 +77,7 @@ def fake_tools(setup, monkeypatch, *, post_change=False):
         if command[2] == "backup-encrypted":
             calls.append("acquire")
             assert "--web-db-match-confirmed" in command
+            assert command[command.index("--snapshot") + 1] == "00000003-0000001B-1"
             assert Path(env["PGSERVICEFILE"]) != setup.service
             assert "PGHOST" not in env
             archive = setup.folder / ARCHIVE
@@ -93,6 +101,7 @@ def fake_tools(setup, monkeypatch, *, post_change=False):
             os.close(fd)
 
     monkeypatch.setattr(recovery, "run", run)
+    monkeypatch.setattr(recovery.recovery_snapshot, "capture", snapshot)
     monkeypatch.setattr(recovery, "mounted_usb", mock_usb)
     return calls
 

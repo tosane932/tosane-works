@@ -142,18 +142,37 @@ def recipient_file(path):
     return file
 
 
+class StreamCommandError(ValueError):
+    def __init__(self, producer_code, consumer_code):
+        super().__init__("A streaming command failed; output is incomplete")
+        self.producer_code = producer_code
+        self.consumer_code = consumer_code
+
+
+class ArchiveValidationError(ValueError):
+    def __init__(self, category, message):
+        super().__init__(message)
+        self.category = category
+
+
 def pipe_commands(producer_command, consumer_command, *, output=subprocess.DEVNULL,
-                  capture=False, allow_producer_early_exit=False):
-    producer = subprocess.Popen(producer_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                  capture=False, allow_producer_early_exit=False, env=None, timeout=None,
+                  producer_stderr=subprocess.DEVNULL, consumer_stderr=subprocess.DEVNULL):
+    producer = subprocess.Popen(producer_command, stdout=subprocess.PIPE, stderr=producer_stderr, env=env)
     try:
         consumer = subprocess.Popen(consumer_command, stdin=producer.stdout,
                                     stdout=subprocess.PIPE if capture else output,
-                                    stderr=subprocess.DEVNULL)
+                                    stderr=consumer_stderr, env=env)
         producer.stdout.close()
-        result, _ = consumer.communicate()
-        producer_code = producer.wait()
+        try:
+            result, _ = consumer.communicate(timeout=timeout)
+            producer_code = producer.wait(timeout=timeout)
+        finally:
+            if consumer.poll() is None:
+                consumer.kill()
+                consumer.wait()
         if consumer.returncode != 0 or (producer_code != 0 and not allow_producer_early_exit):
-            raise ValueError("A streaming command failed; output is incomplete")
+            raise StreamCommandError(producer_code, consumer.returncode)
         return result
     finally:
         if producer.poll() is None:
@@ -162,13 +181,18 @@ def pipe_commands(producer_command, consumer_command, *, output=subprocess.DEVNU
 
 
 def encrypted_backup(source_service, source_database, confirm_source,
-                     web_db_match_confirmed, recipient):
+                     web_db_match_confirmed, recipient, snapshot=None):
     if confirm_source != source_database or not web_db_match_confirmed:
         raise ValueError("Source and Web database match must be confirmed separately")
     check_local_configuration()
     source_preflight(source_service, source_database)
     folder = backup_directory()
     recipient = recipient_file(recipient)
+    dump = ["pg_dump", "--dbname", f"service={source_service}", "--format=custom", "--no-owner", "--no-acl"]
+    if snapshot is not None:
+        if not re.fullmatch(r"[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+", snapshot):
+            raise ValueError("Invalid exported snapshot ID")
+        dump.extend(["--snapshot", snapshot])
     timestamp = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y%m%d_%H%M%S")
     filename = f"bakeryhub_{timestamp}_{uuid.uuid4().hex[:12]}.dump.age"
     final = folder / filename
@@ -178,8 +202,7 @@ def encrypted_backup(source_service, source_database, confirm_source,
         fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, "wb") as sink:
-                pipe_commands(["pg_dump", "--dbname", f"service={source_service}",
-                               "--format=custom", "--no-owner", "--no-acl"],
+                pipe_commands(dump,
                               ["age", "--encrypt", "--recipients-file", str(recipient)],
                               output=sink)
                 sink.flush()
@@ -215,7 +238,8 @@ def encrypted_file_digest(path):
     return size, digest
 
 
-def verify_encrypted_archive(path, identity_file, expected_sha256):
+def verify_encrypted_archive(path, identity_file, expected_sha256, *, expected_major=None, expected_database=None,
+                             pipe=pipe_commands):
     if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ValueError("Expected SHA-256 must be a lowercase hex digest")
     identity_file = private_file(identity_file)
@@ -223,19 +247,27 @@ def verify_encrypted_archive(path, identity_file, expected_sha256):
         raise ValueError("Decryption key must not be stored with the backup")
     size, digest = encrypted_file_digest(path)
     if digest != expected_sha256:
-        raise ValueError("Encrypted file SHA-256 mismatch")
+        raise ArchiveValidationError("checksum_mismatch", "Encrypted file SHA-256 mismatch")
     decrypt = ["age", "--decrypt", "--identity", str(identity_file), str(path)]
     # The SQL stream is discarded in /dev/null. No plain dump is written.
-    pipe_commands(decrypt, ["pg_restore", "--file", os.devnull])
+    pipe(decrypt, ["pg_restore", "--file", os.devnull])
     # pg_restore --list may stop after the TOC. The first pass already checked
     # the entire authenticated age stream, so an early SIGPIPE here is normal.
-    listing = pipe_commands(decrypt, ["pg_restore", "--list"], capture=True,
+    listing = pipe(decrypt, ["pg_restore", "--list"], capture=True,
                             allow_producer_early_exit=True).decode("utf-8", errors="replace")
+    if expected_major is not None:
+        version = re.search(r"^;\s*Dumped from database version:\s*(\d+)\b", listing, re.MULTILINE)
+        if not version or int(version[1]) != expected_major:
+            raise ArchiveValidationError("archive_version_mismatch", "Archive database version differs from receipt")
+    if expected_database is not None:
+        database = re.search(r"^;\s*dbname:\s*(\S+)\s*$", listing, re.MULTILINE)
+        if not database or database[1] != expected_database:
+            raise ArchiveValidationError("archive_database_mismatch", "Archive database differs from receipt")
     for entry in (" TABLE public datasets ", " TABLE public products ",
                   " TABLE public daily_sales ", " TABLE public alembic_version ",
                   " TABLE DATA public daily_sales "):
         if entry not in listing:
-            raise ValueError("Encrypted archive lacks a required table or data entry")
+            raise ArchiveValidationError("archive_table_missing", "Encrypted archive lacks a required table or data entry")
     return size, digest
 
 
@@ -428,9 +460,12 @@ def main():
     encrypted.add_argument("--confirm-source", required=True)
     encrypted.add_argument("--web-db-match-confirmed", action="store_true")
     encrypted.add_argument("--recipient-file", required=True)
+    encrypted.add_argument("--snapshot")
     verify = sub.add_parser("verify-encrypted")
     verify.add_argument("--identity-file", required=True)
     verify.add_argument("--sha256", required=True)
+    verify.add_argument("--expected-major", type=int)
+    verify.add_argument("--expected-database")
     verify.add_argument("path")
     encrypted_restore = sub.add_parser("restore-encrypted-approved")
     for name in ("source-service", "source-database", "target-service", "target-database"):
@@ -465,11 +500,13 @@ def main():
         elif args.action == "backup-encrypted":
             path, size, digest = encrypted_backup(
                 args.source_service, args.source_database, args.confirm_source,
-                args.web_db_match_confirmed, args.recipient_file)
+                args.web_db_match_confirmed, args.recipient_file, args.snapshot)
             print(f"ENCRYPTED: {path}; size={size} bytes; SHA-256={digest}; "
                   "decryption and restore NOT TESTED")
         elif args.action == "verify-encrypted":
-            size, digest = verify_encrypted_archive(args.path, args.identity_file, args.sha256)
+            size, digest = verify_encrypted_archive(args.path, args.identity_file, args.sha256,
+                                                    expected_major=args.expected_major,
+                                                    expected_database=args.expected_database)
             print(f"PASS: decrypted custom archive and complete stream; size={size}; "
                   f"encrypted SHA-256={digest}; restore NOT TESTED")
         elif args.action == "restore-encrypted-approved":
