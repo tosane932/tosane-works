@@ -9,6 +9,7 @@ import pytest
 
 import recovery
 import recovery_gui
+import recovery_restore
 from test_recovery import ARCHIVE, SERVICE, approve, fake_tools, setup
 
 
@@ -114,3 +115,30 @@ def test_choosing_config_refreshes_approval_without_contacting_db(setup, window,
     assert window.source_text.get() == f"bakery_test（{SERVICE}）"
     assert window.backup_button.instate(["!disabled"])
     assert setup.settings.approval.read_bytes() == approve_bytes
+
+
+def test_restore_requires_confirmation_and_reports_legacy_scope(setup, window, monkeypatch):
+    approve(setup)
+    fake_tools(setup, monkeypatch)
+    recovery.run_backup(setup.settings)
+    setup.settings.approval.unlink()
+    window.refresh()
+    assert window.connection_text.get() == "未確認"
+    assert window.restore_button.instate(["!disabled"])
+    calls = []
+
+    def restore(settings, backup_id, *, confirmed, notify):
+        calls.append((settings, backup_id, confirmed))
+        notify("restore_checked", backup_id)
+        return recovery_restore.RestoreResult(backup_id, "validated")
+
+    monkeypatch.setattr(recovery_restore, "restore_backup", restore)
+    monkeypatch.setattr(recovery_gui.messagebox, "askokcancel", lambda *args, **kwargs: False)
+    window.restore_button.invoke()
+    assert not window.busy and not calls
+    monkeypatch.setattr(recovery_gui.messagebox, "askokcancel", lambda *args, **kwargs: True)
+    window.restore_button.invoke()
+    wait_until(window.root, lambda: not window.busy)
+    assert calls == [(setup.settings, ARCHIVE, True)]
+    assert window.status_text.get() == "隔離復元検証完了"
+    assert "取得時点の比較記録はありません" in window.detail_text.get()

@@ -21,6 +21,7 @@ import tempfile
 from zoneinfo import ZoneInfo
 
 import production_backup_guard as guard
+import recovery_snapshot
 
 
 GUARD_SCRIPT = Path(guard.__file__).resolve()
@@ -31,11 +32,17 @@ BACKUP_OUTPUT = re.compile(r"ENCRYPTED: (.+); size=(\d+) bytes; SHA-256=([a-f0-9
 IDENTITY_NAME = "bakeryhub-age-identity.txt"
 RECIPIENT_NAME = "bakeryhub-age-recipient.txt"
 RECORD_SUFFIX = ".source.json"
+USB_SUFFIX = ".usb.json"
+RESTORE_SUFFIX = ".restore.json"
 PROGRESS = {
     "source_checked": "取得元を確認しました。",
     "captured": "暗号化原本と取得元記録をG580に保存しました。",
     "verified": "SHA-256と完全復号を確認しました。",
     "copied": "USBへ保存し、原本と取得元記録の再読取照合が一致しました。",
+    "archive_checked": "取得元記録、SHA-256、完全復号を確認しました。",
+    "isolated_ready": "書き込み先を隔離DBに限定しました。",
+    "restored": "隔離DBに復元しました。",
+    "restore_checked": "表・データ指紋・制約を検証し、結果を保存しました。",
 }
 SOURCE_QUERY = """
 BEGIN READ ONLY;
@@ -90,6 +97,8 @@ class BackupResult:
 class BackupSummary:
     backup_id: str
     acquired_at: datetime
+    usb_at: datetime | None = None
+    restore_status: str | None = None
 
 
 class RecoveryError(Exception):
@@ -108,9 +117,9 @@ def json_bytes(value):
     return (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
 
 
-def read_private_json(path):
+def read_private_json(path, max_size=64 * 1024):
     path = guard.private_file(path)
-    if path.stat().st_size > 64 * 1024:
+    if path.stat().st_size > max_size:
         raise ValueError("Recovery metadata is too large")
     return json.loads(path.read_bytes())
 
@@ -212,6 +221,39 @@ def approved_source(settings):
     return source
 
 
+def desktop_selection(base):
+    """戻り値の承認情報は起動中の表示・操作における照合基準。"""
+    path = base.config / "recovery-desktop.json"
+    if not os.path.lexists(path):
+        return base, None
+    try:
+        guard.private_directory(base.config)
+        record = read_private_json(path)
+        if record["version"] != 1 or not Path(record["config"]).is_absolute():
+            raise ValueError
+        return Settings(Path(record["config"]), base.usb), Source(**record["source"])
+    except (OSError, ValueError, TypeError, KeyError):
+        raise RecoveryError("desktop_selection", "保存したデスクトップ設定を確認できません。",
+                            "--config-dir で既存の設定を指定し、内容を確認してください。") from None
+
+
+def remember_desktop_selection(base, settings, displayed):
+    if approved_source(settings) != displayed:
+        raise RecoveryError("source_changed", "画面表示後に承認済みの取得元が変わりました。",
+                            "取得元を確認してから選び直してください。")
+    try:
+        base.config.mkdir(parents=True, mode=0o700, exist_ok=True)
+        guard.private_directory(base.config)
+        path = base.config / "recovery-desktop.json"
+        if os.path.lexists(path):
+            guard.private_file(path)
+        save_private_json(path, {"version": 1, "config": str(settings.config),
+                                 "source": vars(displayed)}, replace=True)
+    except (OSError, ValueError):
+        raise RecoveryError("desktop_selection", "次回の接続設定を保存できません。",
+                            "設定ディレクトリの所有者と権限を確認してください。") from None
+
+
 @contextmanager
 def approved_connection(settings):
     source, approved_at, record = _approved_profile(settings)
@@ -285,11 +327,15 @@ def acquire(settings, folder, notify, expected_source=None):
         notify("source_checked", None)
         start = now()
         try:
-            output = run([sys.executable, str(GUARD_SCRIPT), "backup-encrypted",
-                          "--source-service", source.service, "--source-database", source.database,
-                          "--confirm-source", source.database, "--web-db-match-confirmed",
-                          "--recipient-file", str(folder.parent / "keys" / RECIPIENT_NAME)],
-                         env=env, timeout=900)
+            with recovery_snapshot.capture(source.service, env, run) as (token, snapshot):
+                recovery_snapshot.validate_baseline(snapshot, before["revision"])
+                if len(json_bytes(snapshot)) > 56 * 1024:
+                    raise ValueError("Snapshot metadata exceeds the protected receipt limit")
+                output = run([sys.executable, str(GUARD_SCRIPT), "backup-encrypted",
+                              "--source-service", source.service, "--source-database", source.database,
+                              "--confirm-source", source.database, "--web-db-match-confirmed",
+                              "--recipient-file", str(folder.parent / "keys" / RECIPIENT_NAME),
+                              "--snapshot", token], env=env, timeout=900)
             match = BACKUP_OUTPUT.fullmatch(output)
             if not match:
                 raise ValueError
@@ -299,8 +345,8 @@ def acquire(settings, folder, notify, expected_source=None):
                     or guard.private_file(archive).stat().st_size != int(size)
                     or int(size) <= 0):
                 raise ValueError
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise RecoveryError("dump", "暗号化取得の完了を確認できません。",
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            raise RecoveryError("dump", "同一時点の照合記録または暗号化取得の完了を確認できません。",
                                 "接続、保存先の権限・空き容量、pg_dump 18、age公開鍵を確認してください。") from None
         try:
             after = live_identity(source, env)
@@ -313,7 +359,7 @@ def acquire(settings, folder, notify, expected_source=None):
     record = {"version": 1, "backup_id": archive.name, "size": int(size), "sha256": digest,
               "service": source.service, "host": source.host, "render_id": source.render_id,
               "approval_at": approved_at, "started_at": start, "finished_at": now(),
-              "before": before, "after": after}
+              "before": before, "after": after, "snapshot": snapshot}
     receipt = folder / (archive.name + RECORD_SUFFIX)
     try:
         save_private_json(receipt, record)
@@ -362,8 +408,32 @@ def backup_catalog():
                 continue
         except (RecoveryError, KeyError, TypeError, ValueError):
             continue
-        backups.append(BackupSummary(backup_id, timestamp.astimezone(JST)))
+        usb = operation_record(folder, record, USB_SUFFIX)
+        restore = operation_record(folder, record, RESTORE_SUFFIX)
+        usb_at = datetime.fromisoformat(usb["finished_at"]).astimezone(JST) if usb else None
+        backups.append(BackupSummary(backup_id, timestamp.astimezone(JST), usb_at,
+                                     restore.get("status") if restore else None))
     return sorted(backups, key=lambda backup: (backup.acquired_at, backup.backup_id), reverse=True)
+
+
+def operation_record(folder, record, suffix):
+    try:
+        path = folder / (record["backup_id"] + suffix)
+        result = read_private_json(path, max_size=1024 * 1024)
+        if ((result["backup_id"], result["sha256"]) != (record["backup_id"], record["sha256"])
+                or datetime.fromisoformat(result["finished_at"]).utcoffset() is None):
+            return None
+        return result
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def save_operation(folder, record, suffix, report):
+    path = folder / (record["backup_id"] + suffix)
+    if os.path.lexists(path):
+        guard.private_file(path)
+    save_private_json(path, {"version": 1, "backup_id": record["backup_id"], "sha256": record["sha256"],
+                             "finished_at": now(), **report}, replace=True)
 
 
 def open_directory(name, *, parent=None):
@@ -395,6 +465,26 @@ def check_usb(settings):
     except (OSError, ValueError):
         raise RecoveryError("usb_status", "USBまたはG580の保存先を確認できません。",
                             "接続、アンロック、保存先の権限を確認してください。") from None
+
+
+@contextmanager
+def usb_identity(usb):
+    # マウント済みのディレクトリFDから鍵を開き、途中で別の媒体へ切り替えない。
+    fd = open_directory("keys", parent=usb)
+    try:
+        if os.fstat(fd).st_dev != os.fstat(usb).st_dev:
+            raise ValueError("Key folder is another filesystem")
+        yield guard.private_file(Path(f"/proc/{os.getpid()}/fd/{fd}") / IDENTITY_NAME)
+    finally:
+        os.close(fd)
+
+
+def check_archive(archive, digest, identity, *, expected_source=None):
+    command = [sys.executable, str(GUARD_SCRIPT), "verify-encrypted", "--identity-file", str(identity)]
+    if expected_source:
+        command.extend(["--expected-major", str(expected_source["postgres_major"]),
+                        "--expected-database", expected_source["database"]])
+    run(command + ["--sha256", digest, str(archive)], timeout=900)
 
 
 def hash_at(directory, name):
@@ -447,20 +537,12 @@ def copy_checked(path, directory, expected):
 def verify_and_copy(settings, folder, archive, receipt, record, notify):
     try:
         with mounted_usb(settings.usb, folder) as usb:
-            # 保持中のFD経由で鍵を開く。途中でUSBが外れた場合も別の媒体に切り替えない。
-            keys = open_directory("keys", parent=usb)
             try:
-                if os.fstat(keys).st_dev != os.fstat(usb).st_dev:
-                    raise ValueError("Key folder is another filesystem")
-                identity = guard.private_file(Path(f"/proc/{os.getpid()}/fd/{keys}") / IDENTITY_NAME)
-                run([sys.executable, str(GUARD_SCRIPT), "verify-encrypted",
-                     "--identity-file", str(identity), "--sha256", record["sha256"], str(archive)],
-                    timeout=900)
+                with usb_identity(usb) as identity:
+                    check_archive(archive, record["sha256"], identity)
             except (OSError, ValueError, subprocess.SubprocessError):
                 raise RecoveryError("archive_verify", "原本のSHA-256または完全復号を確認できません。",
                                     "鍵ファイル、暗号文、pg_restore 18とageを確認してください。") from None
-            finally:
-                os.close(keys)
             notify("verified", archive.name)
             backups = open_directory("backups", parent=usb)
             try:
@@ -486,6 +568,11 @@ def verify_and_copy(settings, folder, archive, receipt, record, notify):
     except (OSError, ValueError):
         raise RecoveryError("usb_copy", "USBへのコピーまたは再読取照合が完了しませんでした。",
                             "USBの接続、空き容量、backups/database の権限を確認してください。", archive.name) from None
+    try:
+        save_operation(folder, record, USB_SUFFIX, {"status": "saved"})
+    except (OSError, ValueError):
+        raise RecoveryError("usb_record", "USBの照合後、保存完了日時をG580に記録できませんでした。",
+                            "G580の空き容量と権限を確認して再開してください。", archive.name) from None
     notify("copied", archive.name)
     return BackupResult(archive.name)
 

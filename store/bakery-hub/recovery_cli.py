@@ -4,6 +4,7 @@ import argparse
 import sys
 
 import recovery
+import recovery_restore
 
 
 def show_progress(stage, backup_id):
@@ -20,6 +21,9 @@ def main(argv=None):
     commands.add_parser("backup", help="暗号化取得・完全復号・USB保存を一括実行")
     resume = commands.add_parser("resume", help="G580の原本から完全復号とUSB保存を再開")
     resume.add_argument("backup_id", nargs="?", help="省略時は最新の記録から再開")
+    restore = commands.add_parser("verify-restore", help="選択世代を一時Docker DBに隔離復元して検証")
+    restore.add_argument("backup_id")
+    restore.add_argument("--confirm-backup-id", required=True, help="隔離復元を承認する世代ID")
     args = parser.parse_args(argv)
     try:
         settings = recovery.Settings.for_g580(args.config_dir)
@@ -31,6 +35,13 @@ def main(argv=None):
             confirmation = input("照合できた場合はDB名を入力してください → ").strip()
             recovery.approve_source(settings, source, confirmation)
             print("この取得元をG580に登録しました。")
+        elif args.command == "verify-restore":
+            result = recovery_restore.restore_backup(settings, args.backup_id,
+                                                     confirmed=args.backup_id == args.confirm_backup_id,
+                                                     notify=show_progress)
+            detail = ("取得時点の全表・構造と一致" if result.status == "matched"
+                      else "内部整合性を確認（取得時点の比較記録なし）")
+            print(f"隔離復元検証完了（{detail}）。結果を .restore.json に保存しました。")
         else:
             result = recovery.run_backup(
                 settings, resume=args.command == "resume",
