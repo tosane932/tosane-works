@@ -320,7 +320,7 @@ jobs:
           pg_restore --version
           age --version
       - name: Targeted age streaming and safety tests only
-        run: pytest tests/test_production_backup_guard.py tests/test_production_backup_offline.py tests/test_production_backup_encrypted_postgresql.py tests/test_recovery.py tests/test_recovery_restore.py -v
+        run: pytest tests/test_production_backup_guard.py tests/test_production_backup_offline.py tests/test_production_backup_encrypted_postgresql.py tests/test_recovery.py tests/test_recovery_restore.py tests/test_recovery_diagnostics.py -v
       - name: Verify exported snapshots and disposable offline Docker restores
         if: startsWith(github.head_ref, 'feature/bakery-hub-recovery-')
         env:

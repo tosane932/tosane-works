@@ -142,13 +142,27 @@ def recipient_file(path):
     return file
 
 
+class StreamCommandError(ValueError):
+    def __init__(self, producer_code, consumer_code):
+        super().__init__("A streaming command failed; output is incomplete")
+        self.producer_code = producer_code
+        self.consumer_code = consumer_code
+
+
+class ArchiveValidationError(ValueError):
+    def __init__(self, category, message):
+        super().__init__(message)
+        self.category = category
+
+
 def pipe_commands(producer_command, consumer_command, *, output=subprocess.DEVNULL,
-                  capture=False, allow_producer_early_exit=False, env=None, timeout=None):
-    producer = subprocess.Popen(producer_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+                  capture=False, allow_producer_early_exit=False, env=None, timeout=None,
+                  producer_stderr=subprocess.DEVNULL, consumer_stderr=subprocess.DEVNULL):
+    producer = subprocess.Popen(producer_command, stdout=subprocess.PIPE, stderr=producer_stderr, env=env)
     try:
         consumer = subprocess.Popen(consumer_command, stdin=producer.stdout,
                                     stdout=subprocess.PIPE if capture else output,
-                                    stderr=subprocess.DEVNULL, env=env)
+                                    stderr=consumer_stderr, env=env)
         producer.stdout.close()
         try:
             result, _ = consumer.communicate(timeout=timeout)
@@ -158,7 +172,7 @@ def pipe_commands(producer_command, consumer_command, *, output=subprocess.DEVNU
                 consumer.kill()
                 consumer.wait()
         if consumer.returncode != 0 or (producer_code != 0 and not allow_producer_early_exit):
-            raise ValueError("A streaming command failed; output is incomplete")
+            raise StreamCommandError(producer_code, consumer.returncode)
         return result
     finally:
         if producer.poll() is None:
@@ -224,7 +238,8 @@ def encrypted_file_digest(path):
     return size, digest
 
 
-def verify_encrypted_archive(path, identity_file, expected_sha256, *, expected_major=None, expected_database=None):
+def verify_encrypted_archive(path, identity_file, expected_sha256, *, expected_major=None, expected_database=None,
+                             pipe=pipe_commands):
     if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ValueError("Expected SHA-256 must be a lowercase hex digest")
     identity_file = private_file(identity_file)
@@ -232,27 +247,27 @@ def verify_encrypted_archive(path, identity_file, expected_sha256, *, expected_m
         raise ValueError("Decryption key must not be stored with the backup")
     size, digest = encrypted_file_digest(path)
     if digest != expected_sha256:
-        raise ValueError("Encrypted file SHA-256 mismatch")
+        raise ArchiveValidationError("checksum_mismatch", "Encrypted file SHA-256 mismatch")
     decrypt = ["age", "--decrypt", "--identity", str(identity_file), str(path)]
     # The SQL stream is discarded in /dev/null. No plain dump is written.
-    pipe_commands(decrypt, ["pg_restore", "--file", os.devnull])
+    pipe(decrypt, ["pg_restore", "--file", os.devnull])
     # pg_restore --list may stop after the TOC. The first pass already checked
     # the entire authenticated age stream, so an early SIGPIPE here is normal.
-    listing = pipe_commands(decrypt, ["pg_restore", "--list"], capture=True,
+    listing = pipe(decrypt, ["pg_restore", "--list"], capture=True,
                             allow_producer_early_exit=True).decode("utf-8", errors="replace")
     if expected_major is not None:
         version = re.search(r"^;\s*Dumped from database version:\s*(\d+)\b", listing, re.MULTILINE)
         if not version or int(version[1]) != expected_major:
-            raise ValueError("Archive database version differs from receipt")
+            raise ArchiveValidationError("archive_version_mismatch", "Archive database version differs from receipt")
     if expected_database is not None:
         database = re.search(r"^;\s*dbname:\s*(\S+)\s*$", listing, re.MULTILINE)
         if not database or database[1] != expected_database:
-            raise ValueError("Archive database differs from receipt")
+            raise ArchiveValidationError("archive_database_mismatch", "Archive database differs from receipt")
     for entry in (" TABLE public datasets ", " TABLE public products ",
                   " TABLE public daily_sales ", " TABLE public alembic_version ",
                   " TABLE DATA public daily_sales "):
         if entry not in listing:
-            raise ValueError("Encrypted archive lacks a required table or data entry")
+            raise ArchiveValidationError("archive_table_missing", "Encrypted archive lacks a required table or data entry")
     return size, digest
 
 

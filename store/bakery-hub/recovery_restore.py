@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import production_backup_guard as guard
 import recovery
+import recovery_diagnostics as diagnostics
 import recovery_snapshot
 
 
@@ -39,6 +40,13 @@ SELECT json_build_object(
        AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)
 );
 """
+STAGE_LABELS = {
+    "source_record": "取得元記録の検証", "client_version": "PostgreSQLクライアントの確認",
+    "memory": "メモリ・スワップの確認", "usb": "USB・鍵の確認", "archive_verify": "原本の検証・復号",
+    "container_prepare": "隔離DBの準備", "restore_preflight": "復元直前の隔離DB確認",
+    "restore_stream": "隔離DBへの復元", "manifest_sql": "復元後の整合性検査",
+    "manifest_compare": "取得時点と復元結果の照合", "cleanup": "隔離コンテナの後処理",
+}
 
 
 @dataclass(frozen=True)
@@ -48,14 +56,14 @@ class RestoreResult:
 
 
 def local_environment():
-    return {key: value for key, value in os.environ.items() if not key.startswith(("PG", "DOCKER"))}
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("PG", "DOCKER"))}
+    return env | {"LC_ALL": "C"}
 
 
 def docker(*args, timeout=25, input_text=None):
-    result = subprocess.run([*DOCKER, *args], env=local_environment(), input=input_text,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, check=True, timeout=timeout)
-    return result.stdout.strip()
+    tool = "psql" if args[:2] == ("exec", "-i") else "docker"
+    return diagnostics.run([*DOCKER, *args], tool=tool, env=local_environment(),
+                           input_text=input_text, timeout=timeout)
 
 
 def require_memory():
@@ -112,7 +120,7 @@ def inspect_container(container, label):
 
 
 def target_client(container):
-    return ("exec", "-i", container, "psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
+    return ("exec", "-i", container, "psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
             "-h", "/var/run/postgresql", "-U", "postgres", "-d", TARGET)
 
 
@@ -133,17 +141,17 @@ def remove_owned(label):
                 raise ValueError
             try:
                 docker("container", "rm", "-fv", container)
-            except subprocess.CalledProcessError:
+            except (subprocess.CalledProcessError, diagnostics.CommandFailure):
                 # --rm can remove it first as PostgreSQL shuts down.
                 if docker("container", "ls", "-aq", "--filter", f"id={container}"):
                     raise
         if docker("container", "ls", "-aq", "--filter", f"label={ACTIVITY_LABEL}={label}"):
             raise ValueError
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         raise recovery.RecoveryError(
             "restore_cleanup", "隔離コンテナの後処理を確認できませんでした。",
             f"スワップを戻す前に、一時コンテナ bakeryhub-restore-{label} の停止・削除を確認してください。",
-        ) from None
+        ) from (exc if isinstance(exc, diagnostics.CommandFailure) else None)
 
 
 @contextmanager
@@ -153,9 +161,10 @@ def isolated_container():
         image = docker("image", "inspect", "--format", "{{.Id}}", IMAGE)
         if not IMAGE_ID.fullmatch(image):
             raise ValueError
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise recovery.RecoveryError("restore_docker", "ローカルDockerまたは復元用イメージを確認できません。",
-                                     f"Dockerを起動し、ローカルに {IMAGE} があることを確認してください。") from None
+                                     f"Dockerを起動し、ローカルに {IMAGE} があることを確認してください。") from (
+                                         exc if isinstance(exc, diagnostics.CommandFailure) else None)
 
     label = uuid4().hex
     mounts = [arg for path, options in TMPFS.items() for arg in ("--tmpfs", f"{path}:{options}")]
@@ -177,24 +186,49 @@ def isolated_container():
             try:
                 ensure_empty(container, label)
                 break
-            except subprocess.CalledProcessError:
+            except diagnostics.CommandFailure:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.5)
         yield container, label
-    finally:
+    except BaseException as original:
+        try:
+            remove_owned(label)
+        except recovery.RecoveryError as cleanup:
+            cleanup.operation_error = original
+            raise
+        raise
+    else:
         remove_owned(label)
 
 
 def restore_stream(container, label, archive, identity):
-    require_memory()
-    ensure_empty(container, label)
-    guard.pipe_commands(
+    try:
+        require_memory()
+        ensure_empty(container, label)
+    except (recovery.RecoveryError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        exc.restore_stage = "restore_preflight"
+        raise
+    diagnostics.restore_pipe(
         ["age", "--decrypt", "--identity", str(identity), str(archive)],
         [*DOCKER, "exec", "-i", container, "pg_restore", "--single-transaction", "--exit-on-error",
          "--no-owner", "--no-acl", "-h", "/var/run/postgresql", "-U", "postgres", "-d", TARGET],
         env=local_environment(), timeout=900,
     )
+
+
+def verify_archive(archive, record, identity):
+    deadline = time.monotonic() + 900
+
+    def observed_pipe(producer, consumer, **kwargs):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise diagnostics.CommandFailure(diagnostics.CommandStatus("pg_restore", None, "timeout"))
+        return diagnostics.restore_pipe(producer, consumer, env=local_environment(), timeout=remaining, **kwargs)
+
+    guard.verify_encrypted_archive(archive, identity, record["sha256"], pipe=observed_pipe,
+                                   expected_major=record["before"]["postgres_major"],
+                                   expected_database=record["before"]["database"])
 
 
 def restore_backup(settings, backup_id, *, confirmed=False, notify=None):
@@ -216,36 +250,58 @@ def restore_backup(settings, backup_id, *, confirmed=False, notify=None):
 def _verify(settings, folder, archive, record, notify):
     error = None
     report = {"status": "failed"}
+    stage = "source_record"
     try:
         revision = verify_source(record)
+        stage = "client_version"
         if guard.client_major("pg_restore") != 18:
             raise recovery.RecoveryError("restore_version", "PostgreSQLクライアントの版が一致しません。",
                                          "pg_restore 18系を使ってください。")
+        stage = "memory"
         require_memory()
+        stage = "usb"
         with recovery.mounted_usb(settings.usb, folder) as usb, recovery.usb_identity(usb) as identity:
+            stage = "archive_verify"
             try:
-                recovery.check_archive(archive, record["sha256"], identity, expected_source=record["before"])
-            except (OSError, ValueError, subprocess.SubprocessError):
+                verify_archive(archive, record, identity)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 raise recovery.RecoveryError("restore_archive", "SHA-256または完全復号が一致しません。",
-                                             "G580原本、取得元記録、USB鍵を確認してください。") from None
+                                             "G580原本、取得元記録、USB鍵を確認してください。") from (
+                                                 exc if isinstance(exc, (diagnostics.CommandFailure,
+                                                                        guard.ArchiveValidationError)) else None)
             notify("archive_checked", archive.name)
+            stage = "container_prepare"
             with isolated_container() as (container, label):
                 notify("isolated_ready", archive.name)
+                stage = "restore_stream"
                 restore_stream(container, label, archive, identity)
                 notify("restored", archive.name)
+                stage = "manifest_sql"
                 actual = recovery_snapshot.parse_manifest(
                     docker(*target_client(container), "-f", "-", input_text=recovery_snapshot.isolated_sql(), timeout=900),
                 )
+                stage = "manifest_compare"
                 comparison, problems = recovery_snapshot.compare(record.get("snapshot"), actual, revision)
+                stage = "cleanup"
         report = {"status": ("failed" if problems else "matched" if comparison == "matched" else "validated"),
                   "comparison": comparison, "problems": problems, "isolated": actual}
     except recovery.RecoveryError as exc:
         error = exc
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        error = recovery.RecoveryError("restore_check", "隔離DBの作成・復元・整合性検証を完了できません。",
-                                       "Docker、PostgreSQL 18、RAM、原本を確認してください。")
+        if error.code == "restore_cleanup":
+            original = getattr(exc, "operation_error", None)
+            if original is not None:
+                report["previous_failure"] = failure_details(stage, original)
+            stage = "cleanup"
+        report["diagnostic"] = failure_details(stage, exc)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        detail = failure_details(stage, exc)
+        report["diagnostic"] = detail
+        error = recovery.RecoveryError("restore_check", f"{STAGE_LABELS[detail['stage']]}で停止しました。",
+                                       "同じ世代の .restore.json で工程・分類・終了コードを確認してください。")
     if error:
         report.update(error=error.code)
+    elif report["status"] == "failed":
+        report.update(error="restore_mismatch", diagnostic=diagnostics.diagnostic("manifest_compare", None, "mismatch"))
     recovery.save_operation(folder, record, recovery.RESTORE_SUFFIX, report)
     if error:
         raise error
@@ -254,3 +310,16 @@ def _verify(settings, folder, archive, record, notify):
                                      "G580の同じ世代の .restore.json を確認してください。")
     notify("restore_checked", archive.name)
     return RestoreResult(archive.name, report["status"])
+
+
+def failure_details(stage, error):
+    stage = getattr(error, "restore_stage", stage)
+    failure = error.__cause__ if isinstance(error.__cause__, (diagnostics.CommandFailure,
+                                                            guard.ArchiveValidationError)) else error
+    fallback = error.code if isinstance(error, recovery.RecoveryError) else "precondition_or_output_invalid"
+    if isinstance(failure, guard.ArchiveValidationError):
+        fallback = failure.category
+    elif isinstance(failure, subprocess.CalledProcessError) and stage == "client_version":
+        failure = diagnostics.CommandFailure(diagnostics.CommandStatus("pg_restore", failure.returncode,
+                                                                       "command_failed"))
+    return diagnostics.diagnostic(stage, failure, fallback)

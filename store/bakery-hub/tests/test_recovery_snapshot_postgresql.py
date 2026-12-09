@@ -2,16 +2,23 @@
 
 from contextlib import contextmanager
 import copy
+from datetime import date
 import os
 from pathlib import Path
 import subprocess
+import time
+from uuid import uuid4
 
+from flask import Flask
+from flask_migrate import Migrate, upgrade
 import psycopg2
 from psycopg2 import sql
 import pytest
 
 import production_backup_guard as guard
+from models import DailySales, Dataset, Product, RegisterProduct, ShopStaff, db
 import recovery
+import recovery_diagnostics
 import recovery_restore
 import recovery_snapshot
 
@@ -20,6 +27,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("RECOVERY_SNAPSHOT_SYNTHETIC_TEST
                                 reason="requires disposable PostgreSQL 18 servers")
 SOURCE = "recovery_snapshot_source"
 TARGET = "recovery_snapshot_target"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def connect(port, database):
@@ -71,10 +79,48 @@ def prepare_source(db):
             """)
 
 
+def prepare_migrated_source(database):
+    app = Flask("recovery_migrated_fixture", static_folder=str(ROOT / "static"))
+    app.config.update(SQLALCHEMY_DATABASE_URI=(f"postgresql+psycopg2://ci_test_user:ci_test_password"
+                                             f"@127.0.0.1:5432/{database}"),
+                      SQLALCHEMY_TRACK_MODIFICATIONS=False)
+    db.init_app(app)
+    Migrate(app, db, directory=str(ROOT / "migrations"))
+    with app.app_context():
+        try:
+            upgrade(directory=str(ROOT / "migrations"), revision="head")
+            owner = Dataset.query.filter_by(system_key="admin").one()
+            item = Product(dataset_id=owner.id, year=2026, month=12, name="fixture bread", price=280)
+            db.session.add(item)
+            db.session.flush()
+            db.session.add(DailySales(product_id=item.id, date=date(2026, 12, 1), quantity=2))
+            db.session.add(RegisterProduct(dataset_id=owner.id, name="fixture photo", price_yen=390,
+                                           photo_webp=b"synthetic-photo"))
+            db.session.add(ShopStaff(dataset_id=owner.id, display_name="fixture staff", role="sales"))
+            db.session.commit()
+        finally:
+            db.session.remove()
+            db.engine.dispose()
+    with connect(5432, database) as connection:
+        with connection.cursor() as cursor:
+            # A stock extension exercises extension restore on the official image.
+            cursor.execute("CREATE EXTENSION pgcrypto")
+            cursor.execute("SELECT version_num FROM alembic_version")
+            revision, = cursor.fetchone()
+            cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+            tables = {name for (name,) in cursor.fetchall()}
+    return revision, tables
+
+
 @pytest.fixture
-def acquired(tmp_path, monkeypatch):
+def acquired(tmp_path, monkeypatch, request):
+    migrated = getattr(request, "param", "minimal") == "migrated"
     with new_database(5432, "sales_data_app_test", SOURCE):
-        prepare_source(SOURCE)
+        if migrated:
+            revision, tables = prepare_migrated_source(SOURCE)
+        else:
+            prepare_source(SOURCE)
+            revision, tables = "synthetic-revision", None
         folder = tmp_path / "BakeryHub-Backup" / "database"
         folder.mkdir(parents=True, mode=0o700)
         folder.parent.chmod(0o700)
@@ -99,26 +145,36 @@ def acquired(tmp_path, monkeypatch):
         recipient = tmp_path / "recipient"
         recipient.write_bytes(subprocess.check_output(["age-keygen", "-y", str(identity)]))
         recipient.chmod(0o600)
-        with recovery_snapshot.capture("snapshot_source", env, recovery.run) as (token, baseline):
-            # Mutate after the source manifest was captured but before pg_dump starts.
-            with connect(5432, SOURCE) as writer:
-                with writer.cursor() as cursor:
-                    cursor.execute("""UPDATE products SET value='{"key":2}'""")
-                    cursor.execute("DELETE FROM training.\"dynamic items\"")
-                    cursor.execute("SELECT nextval('products_id_seq')")
-            archive, size, digest = guard.encrypted_backup(
-                "snapshot_source", SOURCE, SOURCE, True, recipient, token,
-            )
-        assert len(baseline["tables"]) == 7
+        if migrated:
+            archive, size, digest = guard.encrypted_backup("snapshot_source", SOURCE, SOURCE, True, recipient)
+            baseline = None
+        else:
+            archive, size, digest, baseline = capture_with_concurrent_writes(env, recipient)
+        if baseline:
+            assert len(baseline["tables"]) == 7
         timestamp = recovery.now()
         source = {"database": SOURCE, "address": "192.0.2.18", "port": 5432,
-                  "tls": True, "revision": "synthetic-revision", "postgres_major": 18}
+                  "tls": True, "revision": revision, "postgres_major": 18}
         record = {"backup_id": archive.name, "size": size, "sha256": digest, "version": 1,
                   "host": "dpg-fixture-a.example-postgres.render.com", "render_id": "dpg-fixture-a",
                   "service": "snapshot_source", "approval_at": timestamp, "started_at": timestamp,
-                  "finished_at": timestamp, "before": source, "after": source, "snapshot": baseline}
+                  "finished_at": timestamp, "before": source, "after": source}
+        if baseline:
+            record["snapshot"] = baseline
         recovery.save_private_json(folder / (archive.name + recovery.RECORD_SUFFIX), record)
-        yield archive, folder, identity, record
+        yield archive, folder, identity, record, tables
+
+
+def capture_with_concurrent_writes(env, recipient):
+    with recovery_snapshot.capture("snapshot_source", env, recovery.run) as (token, baseline):
+        # Mutate after the source manifest was captured but before pg_dump starts.
+        with connect(5432, SOURCE) as writer:
+            with writer.cursor() as cursor:
+                cursor.execute("""UPDATE products SET value='{"key":2}'""")
+                cursor.execute("DELETE FROM training.\"dynamic items\"")
+                cursor.execute("SELECT nextval('products_id_seq')")
+        archive, size, digest = guard.encrypted_backup("snapshot_source", SOURCE, SOURCE, True, recipient, token)
+    return archive, size, digest, baseline
 
 
 def inspect_synthetic(database):
@@ -130,7 +186,7 @@ def inspect_synthetic(database):
 
 
 def test_exported_snapshot_dump_keeps_original_rows_despite_live_writes(acquired):
-    archive, _, identity, record = acquired
+    archive, _, identity, record, _ = acquired
     assert guard.verify_encrypted_archive(archive, identity, record["sha256"],
                                           expected_major=18, expected_database=SOURCE)[0] == record["size"]
     with pytest.raises(ValueError, match="version differs"):
@@ -160,8 +216,9 @@ def test_exported_snapshot_dump_keeps_original_rows_despite_live_writes(acquired
 
 
 @pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
+@pytest.mark.parametrize("acquired", ["minimal", "migrated"], indirect=True)
 def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp_path):
-    archive, folder, identity, record = acquired
+    archive, folder, identity, record, tables = acquired
     admin = connect(5432, "sales_data_app_test")
     admin.autocommit = True
     try:
@@ -181,17 +238,6 @@ def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp
 
     settings = recovery.Settings(tmp_path / "no-source-settings", identity.parent.parent)
     monkeypatch.setattr(recovery, "mounted_usb", usb)
-    # The real CLI guard runs in a child process. Set only its fixture directory,
-    # keeping the archive checks and command-line arguments identical to G580.
-    synthetic_guard = tmp_path / "verify_fixture.py"
-    synthetic_guard.write_text(
-        "from pathlib import Path\nimport sys\n"
-        f"sys.path.insert(0, {str(Path(guard.__file__).resolve().parent)!r})\n"
-        "import production_backup_guard as guard\n"
-        f"guard.BACKUP_DIR = Path({str(folder)!r})\n"
-        "guard.main()\n"
-    )
-    monkeypatch.setattr(recovery, "GUARD_SCRIPT", synthetic_guard)
     # Only this synthetic CI fixture can bypass the G580 RAM/swap check.
     monkeypatch.setattr(recovery_restore, "require_memory", lambda: None)
     monkeypatch.delenv("PGSERVICEFILE")
@@ -204,15 +250,68 @@ def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp
                                                  notify=lambda stage, _: events.append(stage))
     except recovery.RecoveryError as error:
         pytest.fail(f"Synthetic isolated restore stopped at {events}: {error.code}")
-    assert result.status == "matched"
+    assert result.status == ("validated" if tables else "matched")
     assert events == ["archive_checked", "isolated_ready", "restored", "restore_checked"]
     saved = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
-    assert saved["comparison"] == "matched" and len(saved["isolated"]["tables"]) == 7
+    if tables:
+        assert saved["comparison"] == "unavailable"
+        assert len(tables) >= 20
+        assert {item["name"] for item in saved["isolated"]["tables"]} == tables
+        assert saved["isolated"]["revision"] == record["before"]["revision"]
+    else:
+        assert saved["comparison"] == "matched" and len(saved["isolated"]["tables"]) == 7
     assert not recovery_restore.docker("container", "ls", "-aq", "--filter",
                                        f"label={recovery_restore.ACTIVITY_LABEL}")
 
-    old = copy.deepcopy(record)
-    old.pop("snapshot")
-    recovery.save_private_json(folder / (archive.name + recovery.RECORD_SUFFIX), old, replace=True)
-    assert recovery_restore.restore_backup(settings, archive.name, confirmed=True).status == "validated"
-    assert recovery.operation_record(folder, old, recovery.RESTORE_SUFFIX)["comparison"] == "unavailable"
+    if not tables:
+        old = copy.deepcopy(record)
+        old.pop("snapshot")
+        recovery.save_private_json(folder / (archive.name + recovery.RECORD_SUFFIX), old, replace=True)
+        assert recovery_restore.restore_backup(settings, archive.name, confirmed=True).status == "validated"
+        assert recovery.operation_record(folder, old, recovery.RESTORE_SUFFIX)["comparison"] == "unavailable"
+
+
+@pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
+def test_restore_never_accepts_the_entrypoint_temporary_postmaster(monkeypatch):
+    docker = recovery_restore.docker
+    image = f"bakeryhub-init-boundary-{uuid4().hex}"
+    dockerfile = """FROM postgres:18.6
+RUN printf '%s\\n' '#!/bin/sh' 'touch /tmp/recovery-init-waiting' \\
+    'while test ! -e /tmp/recovery-init-release; do sleep 0.1; done' \\
+    'rm /tmp/recovery-init-waiting' > /docker-entrypoint-initdb.d/recovery-test.sh \\
+    && chmod +x /docker-entrypoint-initdb.d/recovery-test.sh
+"""
+    docker("build", "--network", "none", "--tag", image, "-", input_text=dockerfile, timeout=120)
+    monkeypatch.setattr(recovery_restore, "IMAGE", image)
+    monkeypatch.setattr(recovery_restore, "require_memory", lambda: None)
+    observations = []
+
+    def overlap_temporary_server(*args, **kwargs):
+        if args[:2] != ("exec", "-i") or args[-1] != recovery_restore.EMPTY_TARGET or observations:
+            return docker(*args, **kwargs)
+        container = args[2]
+        deadline = time.monotonic() + 25
+        while True:
+            try:
+                docker("exec", container, "test", "-f", "/tmp/recovery-init-waiting")
+                break
+            except recovery_diagnostics.CommandFailure:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        try:
+            output = docker(*args, **kwargs)
+            observations.append(True)
+            return output
+        except recovery_diagnostics.CommandFailure:
+            observations.append(False)
+            raise
+        finally:
+            docker("exec", container, "touch", "/tmp/recovery-init-release")
+
+    monkeypatch.setattr(recovery_restore, "docker", overlap_temporary_server)
+    try:
+        with recovery_restore.isolated_container():
+            assert observations == [False], "restore accepted the temporary initialization postmaster"
+    finally:
+        docker("image", "rm", image)

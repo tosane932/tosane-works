@@ -77,7 +77,7 @@ def test_restore_checks_provenance_or_archive_before_creating_docker(setup, monk
         def damaged(*args, **kwargs):
             raise ValueError
 
-        monkeypatch.setattr(recovery, "check_archive", damaged)
+        monkeypatch.setattr(recovery_restore, "verify_archive", damaged)
     recovery.save_private_json(receipt, record, replace=True)
     monkeypatch.setattr(recovery_restore.guard, "client_major", lambda tool: 18)
     monkeypatch.setattr(recovery_restore, "require_memory", lambda: None)
@@ -87,6 +87,8 @@ def test_restore_checks_provenance_or_archive_before_creating_docker(setup, monk
         recovery_restore.restore_backup(setup.settings, ARCHIVE, confirmed=True)
     assert error.value.code == expected[defect]
     assert recovery.backup_catalog()[0].restore_status == "failed"
+    saved = recovery.operation_record(setup.folder, record, recovery.RESTORE_SUFFIX)
+    assert saved["diagnostic"]["stage"] == ("archive_verify" if defect == "sha" else "source_record")
 
 
 def test_refuses_active_swap(monkeypatch):
