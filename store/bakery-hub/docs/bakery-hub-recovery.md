@@ -65,8 +65,58 @@ python3 recovery_cli.py resume
 - 元DBと同じ18系を確認し、空の一時DBへ復号ストリームを流します。対象を動的に検出し、各表の行数・多重集合としてのデータSHA-256、制約、インデックス、トリガー、シーケンス、Alembic、外部キーとDatasetの孤児を検証します。外部テーブル、large object、時間範囲外部キーは照合できないため停止します。
 - `隔離復元・取得時点照合済み` は新方式の取得時点と対象の全表・検証対象の構造が一致した状態です。旧世代の `隔離復元済み（元データ比較なし）` は内部整合性の結果です。シーケンスの動くカウンタはMVCCの対象外なので、復元した値を記録し、定義を比べます。権限・所有者、DB外のファイル、全PostgreSQLオブジェクトを完全比較したという意味ではありません。
 - GUIの結果と世代ごとの `.restore.json` を確認します。通常終了と異常終了の両方で今回のコンテナだけを後処理し、強制中断に備えて40分で停止する構成です。後処理を確認できなければエラーとなるため、既存のG580隔離復元手順でコンテナ停止・削除を確認してからスワップを戻してください。
-- 失敗時の `diagnostic` には `stage`（工程）、`category`（有限の分類名）、`commands`（失敗したツール・終了コード・分類）を保存します。終了コードを得られないタイムアウトなどは `null` です。復元と後処理がともに失敗したときは `previous_failure` に先に失敗した工程も残します。標準エラーの原文、SQL、行データ、コマンド引数は診断記録に含めません。試験報告には診断欄だけを使い、検証ファイル全体はG580に保管します。
+- 失敗時の `diagnostic` には `stage`（工程）、`category`（固定分類）、`commands`（ツール・終了コード・分類）を保存します。終了コードを得られないタイムアウトなどは `null` です。復元専用のPostgreSQL接続から対応するSQLSTATEを取り出せたときは、該当ツールに `sqlstate` を併記します。例として `extension_unavailable` は拡張機能の不足、`setting_unrecognized` は未対応の設定名、`foreign_key_violation` は外部キー制約違反を示します。分類できない場合は `sql_error` が残ることがあります。
+- 復元と後処理がともに失敗したときは `previous_failure` に先に失敗した工程も残します。標準エラーの原文、SQL、行データ、コマンド引数は診断記録に含めません。試験報告には診断欄だけを使い、検証ファイル全体はG580に保管します。
 - 自動検証の対象はRecovery形式の取得元識別記録がある世代です。それ以前の手動保存記録は[既存のオフライン復元手順](offline-encrypted-restore.md)を使用します。
+
+### DBを起動せずに原本の構成を確認する
+
+2026年12月9日 JST、Phase 3の `7951e5c874f1727ca5938540efbb2a8145f2c839` で、G580の旧世代が隔離DBの準備後に `restore_stream / pg_restore / 1 / sql_error` で停止しました。SQL実行時に何が失敗したかは追加診断中です。過去のG580手動試験は別世代で、ホストの18.6クライアントから内部ブリッジ、TCP 5432、`restore_operator` で18.6へ接続しました。Phase 3は別のネットワークなしコンテナ内で、18.6クライアントとUnixソケット5433、`postgres` を使います。両者とも単一トランザクションでエラー時に停止し、所有者・ACLの復元を省きます。
+
+USBを接続して、G580の試験用worktreeの `store/bakery-hub` で次を実行します。原本のSHA-256、取得元記録、完全復号を照合し、取得元・取得ツールの版とアーカイブ目次の項目種別ごとの件数だけを表示します。DB接続・起動は不要です。設定値や拡張名、SQL、一覧原文は表示せず、制約の成否は隔離復元試験で確認します。
+
+```bash
+pg_restore --version
+docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' postgres:18.6
+python3 - <<'PY'
+from collections import Counter
+import json
+import re
+import sys
+
+import production_backup_guard as guard
+import recovery
+import recovery_diagnostics as diagnostics
+import recovery_restore as restore
+
+backup_id = "bakeryhub_20261209_145255_10e3decf33b5.dump.age"
+listing = b""
+
+def capture(producer, consumer, **kwargs):
+    global listing
+    result = diagnostics.restore_pipe(producer, consumer, env=restore.local_environment(), timeout=900, **kwargs)
+    if kwargs.get("capture"):
+        listing = result
+    return result
+
+try:
+    folder = guard.backup_directory()
+    archive, _, record = recovery.existing(folder, backup_id)
+    restore.verify_source(record)
+    with recovery.mounted_usb(recovery.Settings.for_g580().usb, folder) as usb, recovery.usb_identity(usb) as identity:
+        guard.verify_encrypted_archive(archive, identity, record["sha256"], pipe=capture,
+                                       expected_major=record["before"]["postgres_major"],
+                                       expected_database=record["before"]["database"])
+    versions = re.findall(rb"(?m)^;\s*Dumped (?:from database|by pg_dump) version:[ \t]*(\d+(?:\.\d+){0,2})\b", listing)
+    kinds = re.findall(rb"(?m)^\d+; \d+ \d+ (EXTENSION|FK CONSTRAINT|CONSTRAINT|TRIGGER|INDEX|SEQUENCE) ", listing)
+    if len(versions) != 2:
+        sys.exit("未確認：アーカイブの版情報を判別できません。")
+    print(json.dumps({"source_version": versions[0].decode(), "pg_dump_version": versions[1].decode(),
+                      "toc_entries": Counter(item.decode() for item in kinds)}, sort_keys=True))
+except Exception:
+    sys.exit("未確認：G580原本・USB鍵・PostgreSQL 18クライアントの組み合わせを確認してください。")
+PY
+```
 
 次のDBでは、旧設定と世代を保持したまま新しい設定ディレクトリを登録し、CLIで取得元を照合・再承認してからGUIで選択します。期限や実稼働状態を表示する処理は、取得元の承認と実際の接続の表示に分けて拡張できます。本番復元、Render接続先の切り替え、期限照会は別工程です。
 

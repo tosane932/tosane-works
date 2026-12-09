@@ -24,6 +24,21 @@ PG_ROOT = "/var/lib/postgresql"
 TARGET = "isolated_restore"
 INIT_SOCKET_PORT = "5432"
 RESTORE_SOCKET_PORT = "5433"
+RESTORE_APPLICATION = "bakeryhub_restore"
+RESTORE_SQLSTATE = "/tmp/bakeryhub-restore-sqlstate"
+# pg_restore does not print the server SQLSTATE. Retain only the first code from
+# this restore connection, before any server stderr reaches the container log.
+RESTORE_ENTRYPOINT = rf"""
+exec docker-entrypoint.sh "$@" 2> >(
+    umask 077
+    while IFS= read -r line; do
+        if [[ ! -e {RESTORE_SQLSTATE} &&
+              $line =~ ^BAKERYHUB_SQLSTATE[[:space:]]{RESTORE_APPLICATION}[[:space:]]([A-Z0-9]{{5}})[[:space:]](ERROR|FATAL|PANIC): ]]; then
+            printf '%s\n' "${{BASH_REMATCH[1]}}" > {RESTORE_SQLSTATE}
+        fi
+    done
+)
+"""
 ACTIVITY_LABEL = "bakeryhub.recovery"
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
@@ -196,8 +211,10 @@ def isolated_container():
             # Only the final postmaster owns the restore socket suffix.
             "--env", f"PGPORT={INIT_SOCKET_PORT}",
             "--entrypoint", "/usr/bin/timeout", image, "--signal=TERM", "--kill-after=15s", "40m",
-            "docker-entrypoint.sh", "postgres", "-p", RESTORE_SOCKET_PORT,
+            "/bin/bash", "-c", RESTORE_ENTRYPOINT, "bakeryhub-entrypoint", "postgres", "-p", RESTORE_SOCKET_PORT,
             "-c", "listen_addresses=", "-c", "logging_collector=off",
+            "-c", f"log_line_prefix=BAKERYHUB_SQLSTATE %a %e ", "-c", "log_min_messages=error",
+            "-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic", "-c", "lc_messages=C",
         )
         if not CONTAINER_ID.fullmatch(container):
             raise ValueError("Invalid Docker container ID")
@@ -230,13 +247,35 @@ def restore_stream(container, label, archive, identity):
     except (recovery.RecoveryError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         exc.restore_stage = "restore_preflight"
         raise
-    diagnostics.restore_pipe(
-        ["age", "--decrypt", "--identity", str(identity), str(archive)],
-        [*DOCKER, "exec", "-i", container, "pg_restore", "--single-transaction", "--exit-on-error",
-         "--no-owner", "--no-acl", "-h", "/var/run/postgresql", "-p", RESTORE_SOCKET_PORT,
-         "-U", "postgres", "-d", TARGET],
-        env=local_environment(), timeout=900,
-    )
+    try:
+        diagnostics.restore_pipe(
+            ["age", "--decrypt", "--identity", str(identity), str(archive)],
+            [*DOCKER, "exec", "-i", "--env", f"PGAPPNAME={RESTORE_APPLICATION}", container, "pg_restore",
+             "--single-transaction", "--exit-on-error", "--no-owner", "--no-acl",
+             "-h", "/var/run/postgresql", "-p", RESTORE_SOCKET_PORT, "-U", "postgres", "-d", TARGET],
+            env=local_environment(), timeout=900,
+        )
+    except diagnostics.CommandFailure as exc:
+        if any(item.tool == "pg_restore" and item.exit_code is not None for item in exc.commands):
+            state = restore_sqlstate(container)
+            if state:
+                raise diagnostics.restore_sql_failure(exc, state) from None
+        raise
+
+
+def restore_sqlstate(container):
+    # The stderr filter may finish just after pg_restore exits.
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.1)
+        try:
+            state = docker("exec", container, "/bin/bash", "-c",
+                           f"if test -s {RESTORE_SQLSTATE}; then cat {RESTORE_SQLSTATE}; fi", timeout=2)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return None
+        if state in diagnostics.SQLSTATES:
+            return state
+    return None
 
 
 def verify_archive(archive, record, identity):

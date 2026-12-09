@@ -1,7 +1,7 @@
 """Allowlist restore diagnostics. Child stderr is consumed in memory and never saved."""
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import os
 import re
 import signal
@@ -12,15 +12,35 @@ import production_backup_guard as guard
 
 
 SQLSTATES = {
-    b"08001": "connection_unavailable", b"08006": "connection_lost", b"57P01": "connection_lost",
-    b"57P03": "server_starting", b"42501": "permission_denied", b"0A000": "unsupported_feature",
-    b"42704": "missing_database_object", b"42P01": "missing_database_object",
-    b"23503": "constraint_violation", b"23505": "constraint_violation", b"53100": "storage_full",
+    "08001": "connection_unavailable", "08006": "connection_lost", "57P01": "connection_lost",
+    "57P03": "server_starting", "42501": "permission_denied", "0A000": "unsupported_feature",
+    "22001": "value_too_long", "22021": "invalid_encoding", "22023": "invalid_parameter_value",
+    "22P02": "invalid_input_value", "23502": "not_null_violation", "23503": "foreign_key_violation",
+    "23505": "unique_violation", "23514": "check_violation", "23P01": "exclusion_violation",
+    "25006": "read_only_transaction", "3F000": "missing_schema", "42601": "sql_syntax",
+    "42703": "missing_column", "42704": "missing_database_object", "42710": "duplicate_object",
+    "42883": "missing_function", "42P01": "missing_table", "42P07": "duplicate_table",
+    "53100": "storage_full", "53200": "out_of_memory", "54000": "program_limit",
+    "55P03": "lock_unavailable", "57014": "query_canceled", "58P01": "missing_server_file",
+    "P0001": "raised_exception", "XX000": "internal_database_error",
 }
 # Only match tool diagnostic lines. PostgreSQL's context, SQL and row text are ignored.
 PG_LINE = re.compile(rb"^(?:psql:.*?:\s+|pg_restore: error: (?:could not execute query: |COPY failed for table .*?: )?)?"
                      rb"(?:fatal|error):\s+(?:(?P<sqlstate>[0-9a-z]{5}):\s+)?(?P<detail>.*)", re.I)
 DOCKER_LINE = re.compile(rb"^(?:docker: |error response from daemon: |error: |oci runtime exec failed: )", re.I)
+SQL_ERROR_DETAILS = (
+    (b"extension ", (b" is not available", b" has no installation script", b" has no update path"),
+     "extension_unavailable"),
+    (b"could not access file ", (b"no such file",), "missing_server_file"),
+    (b"tablespace ", (b" does not exist",), "tablespace_missing"),
+    (b"unrecognized configuration parameter ", (), "setting_unrecognized"),
+    (b"invalid value for parameter ", (), "invalid_parameter_value"),
+    (b"null value in column ", (b"not-null constraint",), "not_null_violation"),
+    (b"insert or update on table ", (b"violates foreign key constraint",), "foreign_key_violation"),
+    (b"duplicate key value violates unique constraint ", (), "unique_violation"),
+    (b"new row for relation ", (b"violates check constraint",), "check_violation"),
+    (b"conflicting key value violates exclusion constraint ", (), "exclusion_violation"),
+)
 
 
 @dataclass(frozen=True)
@@ -28,6 +48,7 @@ class CommandStatus:
     tool: str
     exit_code: int | None
     category: str
+    sqlstate: str | None = None
 
 
 class CommandFailure(subprocess.SubprocessError):
@@ -57,11 +78,12 @@ def classify_line(tool, line):
         return None
     pg = PG_LINE.match(line)
     if pg:
-        if pg["sqlstate"] and (category := SQLSTATES.get(pg["sqlstate"].upper())):
-            return category
         detail = pg["detail"]
-        if detail.startswith(b"extension ") and b" is not available" in detail:
-            return "extension_unavailable"
+        for prefix, markers, category in SQL_ERROR_DETAILS:
+            if detail.startswith(prefix) and (not markers or any(marker in detail for marker in markers)):
+                return category
+        if pg["sqlstate"] and (category := SQLSTATES.get(pg["sqlstate"].decode("ascii").upper())):
+            return category
         if detail.startswith((b"terminating connection", b"the database system is shutting down")):
             return "connection_lost"
         if detail.startswith(b"the database system is starting up"):
@@ -83,10 +105,23 @@ def classify_line(tool, line):
     return None
 
 
+def restore_sql_failure(error, sqlstate):
+    category = SQLSTATES.get(sqlstate)
+    if not category:
+        return error
+    return CommandFailure(*(
+        replace(item, sqlstate=sqlstate, category=category if item.category in {"command_failed", "sql_error"}
+                else item.category)
+        if item.tool == "pg_restore" and item.exit_code is not None else item
+        for item in error.commands
+    ))
+
+
 class StderrSummary:
     def __init__(self, tool):
         self.tool = tool
         self.category = None
+        self.sqlstate = None
 
     def consume(self, reader):
         with reader:
@@ -96,12 +131,15 @@ class StderrSummary:
                     category = classify_line(self.tool, line)
                     if category and self.category in {None, "sql_error", "docker_command_failed"}:
                         self.category = category
+                        pg = PG_LINE.match(line) if self.tool in {"psql", "pg_restore"} else None
+                        state = pg["sqlstate"].decode("ascii").upper() if pg and pg["sqlstate"] else None
+                        self.sqlstate = state if state in SQLSTATES else None
                 continuation = not line.endswith(b"\n")
 
     def result(self, code):
         category = self.category or ("pipe_closed" if code == -signal.SIGPIPE else "command_failed")
         tool = "docker" if category.startswith("docker_") or category == "container_unavailable" else self.tool
-        return CommandStatus(tool, code, category)
+        return CommandStatus(tool, code, category, self.sqlstate)
 
 
 @contextmanager
@@ -167,4 +205,5 @@ def diagnostic(stage, error, fallback):
     meaningful = next((item for item in commands if item.category not in {"pipe_closed", "command_failed"}), None)
     primary = meaningful or (commands[-1] if commands else None)
     return {"stage": stage, "category": primary.category if primary else fallback,
-            "commands": [asdict(item) for item in commands]}
+            "commands": [{key: value for key, value in asdict(item).items() if key != "sqlstate" or value is not None}
+                         for item in commands]}

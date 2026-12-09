@@ -16,7 +16,10 @@ from psycopg2 import sql
 import pytest
 
 import production_backup_guard as guard
-from models import DailySales, Dataset, Product, RegisterProduct, ShopStaff, db
+from models import (
+    DailySales, Dataset, Product, RegisterPriceHistory, RegisterProduct, RegisterTransaction,
+    RegisterTransactionLine, ShopStaff, db,
+)
 import recovery
 import recovery_diagnostics
 import recovery_restore
@@ -94,8 +97,18 @@ def prepare_migrated_source(database):
             db.session.add(item)
             db.session.flush()
             db.session.add(DailySales(product_id=item.id, date=date(2026, 12, 1), quantity=2))
-            db.session.add(RegisterProduct(dataset_id=owner.id, name="fixture photo", price_yen=390,
-                                           photo_webp=b"synthetic-photo"))
+            product = RegisterProduct(dataset_id=owner.id, name="fixture photo", price_yen=390,
+                                      photo_webp=b"synthetic-photo")
+            sale = RegisterTransaction(dataset_id=owner.id, submission_key=uuid4(), request_digest="a" * 64,
+                                       business_date=date(2026, 12, 1), kind="sale",
+                                       total_yen=780, received_yen=1000, change_yen=220)
+            db.session.add_all((product, sale))
+            db.session.flush()
+            db.session.add(RegisterPriceHistory(dataset_id=owner.id, register_product_id=product.id,
+                                                event="created", new_price_yen=390))
+            db.session.add(RegisterTransactionLine(dataset_id=owner.id, transaction_id=sale.id,
+                                                  register_product_id=product.id, product_name_snapshot=product.name,
+                                                  unit_price_yen=390, quantity=2, line_total_yen=780))
             db.session.add(ShopStaff(dataset_id=owner.id, display_name="fixture staff", role="sales"))
             db.session.commit()
         finally:
@@ -215,17 +228,9 @@ def test_exported_snapshot_dump_keeps_original_rows_despite_live_writes(acquired
         assert prior["rows"] == changed["rows"] == 1 and prior["sha256"] != changed["sha256"]
 
 
-@pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
-@pytest.mark.parametrize("acquired", ["minimal", "migrated"], indirect=True)
-def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp_path):
-    archive, folder, identity, record, tables = acquired
-    admin = connect(5432, "sales_data_app_test")
-    admin.autocommit = True
-    try:
-        with admin.cursor() as cursor:
-            cursor.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(SOURCE)))
-    finally:
-        admin.close()
+@pytest.fixture
+def offline_restore_settings(acquired, monkeypatch, tmp_path):
+    _, folder, identity, _, _ = acquired
 
     @contextmanager
     def usb(path, backup_directory):
@@ -244,9 +249,24 @@ def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp
     monkeypatch.delenv("PGPASSFILE")
     monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
     monkeypatch.setattr(recovery, "live_identity", lambda *args: pytest.fail("source contact"))
+    return settings
+
+
+@pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
+@pytest.mark.parametrize("acquired", ["minimal", "migrated"], indirect=True)
+def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_settings):
+    archive, folder, _, record, tables = acquired
+    admin = connect(5432, "sales_data_app_test")
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cursor:
+            cursor.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(SOURCE)))
+    finally:
+        admin.close()
+
     events = []
     try:
-        result = recovery_restore.restore_backup(settings, archive.name, confirmed=True,
+        result = recovery_restore.restore_backup(offline_restore_settings, archive.name, confirmed=True,
                                                  notify=lambda stage, _: events.append(stage))
     except recovery.RecoveryError as error:
         pytest.fail(f"Synthetic isolated restore stopped at {events}: {error.code}")
@@ -257,6 +277,8 @@ def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp
         assert saved["comparison"] == "unavailable"
         assert len(tables) >= 20
         assert {item["name"] for item in saved["isolated"]["tables"]} == tables
+        rows = {item["name"]: item["rows"] for item in saved["isolated"]["tables"]}
+        assert rows["register_price_history"] == rows["register_transactions"] == rows["register_transaction_lines"] == 1
         assert saved["isolated"]["revision"] == record["before"]["revision"]
     else:
         assert saved["comparison"] == "matched" and len(saved["isolated"]["tables"]) == 7
@@ -267,8 +289,44 @@ def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp
         old = copy.deepcopy(record)
         old.pop("snapshot")
         recovery.save_private_json(folder / (archive.name + recovery.RECORD_SUFFIX), old, replace=True)
-        assert recovery_restore.restore_backup(settings, archive.name, confirmed=True).status == "validated"
+        assert recovery_restore.restore_backup(offline_restore_settings, archive.name, confirmed=True).status == "validated"
         assert recovery.operation_record(folder, old, recovery.RESTORE_SUFFIX)["comparison"] == "unavailable"
+
+
+@pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
+@pytest.mark.parametrize("acquired", ["migrated"], indirect=True)
+def test_restore_records_postgres_sqlstate_when_target_extension_is_missing(acquired, offline_restore_settings, monkeypatch):
+    archive, folder, _, record, _ = acquired
+    docker = recovery_restore.docker
+    image = f"bakeryhub-missing-extension-{uuid4().hex}"
+    dockerfile = """FROM postgres:18.6
+RUN rm /usr/share/postgresql/18/extension/pgcrypto.control
+"""
+    docker("build", "--network", "none", "--tag", image, "-", input_text=dockerfile, timeout=120)
+    original_record = folder / (archive.name + recovery.RECORD_SUFFIX)
+    source_bytes = original_record.read_bytes()
+
+    monkeypatch.setattr(recovery_restore, "IMAGE", image)
+    events = []
+    try:
+        with pytest.raises(recovery.RecoveryError, match="隔離DBへの復元で停止"):
+            recovery_restore.restore_backup(offline_restore_settings, archive.name, confirmed=True,
+                                            notify=lambda stage, _: events.append(stage))
+    finally:
+        docker("image", "rm", image)
+
+    assert events == ["archive_checked", "isolated_ready"]
+    saved = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
+    assert saved["status"] == "failed"
+    detail = saved["diagnostic"]
+    assert detail["stage"] == "restore_stream"
+    assert detail["category"] == "extension_unavailable"
+    assert {"tool": "pg_restore", "exit_code": 1, "category": "extension_unavailable",
+            "sqlstate": "0A000"} in detail["commands"]
+    assert "pgcrypto" not in repr(saved)
+    assert guard.encrypted_file_digest(archive) == (record["size"], record["sha256"])
+    assert original_record.read_bytes() == source_bytes
+    assert not docker("container", "ls", "-aq", "--filter", f"label={recovery_restore.ACTIVITY_LABEL}")
 
 
 @pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
