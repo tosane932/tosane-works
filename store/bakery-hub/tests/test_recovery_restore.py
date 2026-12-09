@@ -160,13 +160,15 @@ def test_failed_restore_report_keeps_precise_stage_and_exit_without_altering_ori
 
     monkeypatch.setattr(recovery_restore, "restore_stream", stream)
     monkeypatch.setattr(recovery_restore, "remove_owned", cleanup)
-    with pytest.raises(recovery.RecoveryError):
+    with pytest.raises(recovery.RecoveryError) as caught:
         recovery_restore.restore_backup(setup.settings, ARCHIVE, confirmed=True)
     saved = recovery.operation_record(setup.folder, record, recovery.RESTORE_SUFFIX)
     primary = {"stage": "restore_stream", "category": "extension_unavailable", "commands": [
         {"tool": "pg_restore", "exit_code": 1, "category": "extension_unavailable"},
     ]}
     assert saved["status"] == "failed"
+    assert caught.value.restore_diagnostic == {k: saved[k] for k in
+                                              ("status", "error", "diagnostic", "previous_failure") if k in saved}
     if cleanup_fails:
         assert saved["previous_failure"] == primary
         assert saved["diagnostic"]["stage"] == "cleanup"

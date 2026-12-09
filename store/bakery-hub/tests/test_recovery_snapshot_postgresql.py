@@ -127,10 +127,29 @@ def prepare_migrated_source(database):
 
 @pytest.fixture
 def acquired(tmp_path, monkeypatch, request):
-    migrated = getattr(request, "param", "minimal") == "migrated"
+    fixture_kind = getattr(request, "param", "minimal")
+    migrated = fixture_kind.startswith("migrated")
     with new_database(5432, "sales_data_app_test", SOURCE):
         if migrated:
             revision, tables = prepare_migrated_source(SOURCE)
+            failing_expression = {
+                "migrated_bad_setting": "set_config('TimeZone', 'fixture-private-zone', true)",
+                "migrated_bad_function": "jsonb_array_length('false'::jsonb)",
+            }.get(fixture_kind)
+            if failing_expression:
+                with connect(5432, SOURCE) as connection, connection.cursor() as cursor:
+                    cursor.execute(f"""
+                        CREATE FUNCTION public.fixture_private_check(n integer) RETURNS integer
+                        LANGUAGE plpgsql IMMUTABLE AS $func$
+                        BEGIN
+                            IF pg_catalog.current_database() = 'isolated_restore' THEN
+                                PERFORM pg_catalog.{failing_expression};
+                            END IF;
+                            RETURN n;
+                        END;
+                        $func$;
+                        CREATE INDEX fixture_private_index ON public.products (public.fixture_private_check(id));
+                    """)
         else:
             prepare_source(SOURCE)
             revision, tables = "synthetic-revision", None
@@ -321,12 +340,48 @@ RUN rm /usr/share/postgresql/18/extension/pgcrypto.control
     detail = saved["diagnostic"]
     assert detail["stage"] == "restore_stream"
     assert detail["category"] == "extension_unavailable"
-    assert {"tool": "pg_restore", "exit_code": 1, "category": "extension_unavailable",
-            "sqlstate": "0A000"} in detail["commands"]
+    command = next(item for item in detail["commands"] if item["tool"] == "pg_restore")
+    assert (command["exit_code"], command["category"], command["sqlstate"]) == (1, "extension_unavailable", "0A000")
+    assert command["context"]["operation"] == "create_extension"
+    assert command["context"]["reason"] == "extension_unavailable"
     assert "pgcrypto" not in repr(saved)
     assert guard.encrypted_file_digest(archive) == (record["size"], record["sha256"])
     assert original_record.read_bytes() == source_bytes
     assert not docker("container", "ls", "-aq", "--filter", f"label={recovery_restore.ACTIVITY_LABEL}")
+
+
+@pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
+@pytest.mark.parametrize(("acquired", "reason", "setting", "backend"), [
+    ("migrated_bad_setting", "invalid_setting", "timezone", "guc.c"),
+    ("migrated_bad_function", "invalid_json_argument", None, "jsonfuncs.c"),
+], indirect=["acquired"])
+def test_restore_distinguishes_setting_and_function_failures_with_same_sqlstate(
+    acquired, offline_restore_settings, reason, setting, backend,
+):
+    archive, folder, _, record, _ = acquired
+    original_record = folder / (archive.name + recovery.RECORD_SUFFIX)
+    source_bytes = original_record.read_bytes()
+    with pytest.raises(recovery.RecoveryError, match="隔離DBへの復元で停止"):
+        recovery_restore.restore_backup(offline_restore_settings, archive.name, confirmed=True)
+
+    saved = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
+    assert saved["status"] == "failed"
+    detail = saved["diagnostic"]
+    assert detail["stage"] == "restore_stream"
+    command = next(item for item in detail["commands"] if item["tool"] == "pg_restore")
+    assert (command["exit_code"], command["category"], command["sqlstate"]) == (1, "invalid_parameter_value", "22023")
+    context = command["context"]
+    assert context["reason"] == reason and context.get("setting") == setting
+    assert (context["operation"], context["restore_phase"], context["toc_kind"]) == ("create_index", "processing_toc", "index")
+    assert context["toc_id"] > 0
+    assert context["server_source"].split(":")[0] == backend
+    assert saved["archive_versions"].keys() == {"source_version", "pg_dump_version"}
+    assert all(version.startswith("18.") for version in saved["archive_versions"].values())
+    assert "fixture_private" not in repr(saved) and "fixture-private" not in repr(saved)
+    assert guard.encrypted_file_digest(archive) == (record["size"], record["sha256"])
+    assert original_record.read_bytes() == source_bytes
+    assert not recovery_restore.docker("container", "ls", "-aq", "--filter",
+                                       f"label={recovery_restore.ACTIVITY_LABEL}")
 
 
 @pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")

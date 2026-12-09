@@ -69,6 +69,31 @@ python3 recovery_cli.py resume
 - 復元と後処理がともに失敗したときは `previous_failure` に先に失敗した工程も残します。標準エラーの原文、SQL、行データ、コマンド引数は診断記録に含めません。試験報告には診断欄だけを使い、検証ファイル全体はG580に保管します。
 - 自動検証の対象はRecovery形式の取得元識別記録がある世代です。それ以前の手動保存記録は[既存のオフライン復元手順](offline-encrypted-restore.md)を使用します。
 
+### SQLSTATE 22023の追加診断を1回で取得する
+
+2026年12月9日 JST、`158d1f10715286dd7b8ae057103afdf25ddbcc5c` でG580の旧世代の再試験は `restore_stream / pg_restore / 1 / 22023` で停止しました。18.6の `setval` の通常の範囲外エラーは `22003` です。合成試験では、同じ `22023` が設定値とJSON関数の引数の両方で発生します。対象世代の原因は以下の診断で切り分けます。
+
+G580の試験用worktreeの `store/bakery-hub` で、USBをアンロックして実行します。空きRAMを確認し、既存手順でスワップ停止後、`swapon --show` に何も表示されない状態で最後の行を実行します。対象世代の確認と復元先の安全ガードはGUIと共通です。
+
+```bash
+swapon --show
+docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' postgres:18.6
+backup_id=bakeryhub_20261209_145255_10e3decf33b5.dump.age
+python3 recovery_cli.py verify-restore "$backup_id" --confirm-backup-id "$backup_id" --report-diagnostic
+```
+
+失敗時は今回の実行のJSON一行だけを共有できます。 `archive_versions` は取得元のPostgreSQL版と取得時のpg_dump版です。 `context` には認識できた項目だけを記録します。
+
+| 項目 | 読み方 |
+|---|---|
+| `restore_phase` | 初期化、アーカイブ目次の処理、終了処理の区別 |
+| `operation` と `reason` | 実行した処理の種類と、判別できた理由。例として `create_index` と `invalid_setting` が同時にあれば、索引の作成中に評価された処理が設定値で失敗したことを示します。 |
+| `setting`・`function` | 許可リストにある設定名・組み込み関数名 |
+| `toc_id`・`toc_kind` | 同じ世代のアーカイブ目次上の項目番号と種類 |
+| `server_source` | 対応するPostgreSQLソースファイルのベース名と行番号 |
+
+結果の記録後は、復元用コンテナが残っていないことを確認し、既存の手順でスワップを戻します。
+
 ### DBを起動せずに原本の構成を確認する
 
 2026年12月9日 JST、Phase 3の `7951e5c874f1727ca5938540efbb2a8145f2c839` で、G580の旧世代が隔離DBの準備後に `restore_stream / pg_restore / 1 / sql_error` で停止しました。SQL実行時に何が失敗したかは追加診断中です。過去のG580手動試験は別世代で、ホストの18.6クライアントから内部ブリッジ、TCP 5432、`restore_operator` で18.6へ接続しました。Phase 3は別のネットワークなしコンテナ内で、18.6クライアントとUnixソケット5433、`postgres` を使います。両者とも単一トランザクションでエラー時に停止し、所有者・ACLの復元を省きます。
@@ -107,12 +132,11 @@ try:
         guard.verify_encrypted_archive(archive, identity, record["sha256"], pipe=capture,
                                        expected_major=record["before"]["postgres_major"],
                                        expected_database=record["before"]["database"])
-    versions = re.findall(rb"(?m)^;\s*Dumped (?:from database|by pg_dump) version:[ \t]*(\d+(?:\.\d+){0,2})\b", listing)
+    versions = diagnostics.archive_versions(listing)
     kinds = re.findall(rb"(?m)^\d+; \d+ \d+ (EXTENSION|FK CONSTRAINT|CONSTRAINT|TRIGGER|INDEX|SEQUENCE) ", listing)
     if len(versions) != 2:
         sys.exit("未確認：アーカイブの版情報を判別できません。")
-    print(json.dumps({"source_version": versions[0].decode(), "pg_dump_version": versions[1].decode(),
-                      "toc_entries": Counter(item.decode() for item in kinds)}, sort_keys=True))
+    print(json.dumps(versions | {"toc_entries": Counter(item.decode() for item in kinds)}, sort_keys=True))
 except Exception:
     sys.exit("未確認：G580原本・USB鍵・PostgreSQL 18クライアントの組み合わせを確認してください。")
 PY
