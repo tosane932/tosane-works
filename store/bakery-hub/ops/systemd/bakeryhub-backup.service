@@ -1,0 +1,12 @@
+[Unit]
+Description=Bakery Hub Recovery 暗号化バックアップ
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/tosane-works/store/bakery-hub
+ExecStart=/usr/bin/python3 recovery_cli.py backup
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=40min
+# 2 は G580 の原本が保存済みで、USB 接続待ち。
+SuccessExitStatus=2

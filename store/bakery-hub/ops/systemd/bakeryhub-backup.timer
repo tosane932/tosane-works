@@ -1,0 +1,9 @@
+[Unit]
+Description=Bakery Hub Recovery 毎日のバックアップ
+
+[Timer]
+OnCalendar=*-*-* 20:30:00 Asia/Tokyo
+Persistent=true
+
+[Install]
+WantedBy=timers.target

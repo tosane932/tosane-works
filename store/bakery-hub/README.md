@@ -47,6 +47,10 @@
 
 提供元の一次資料：[METデータモデル](https://docs.api.met.no/doc/locationforecast/datamodel.html)、[利用条件](https://docs.api.met.no/doc/TermsOfService.html)、[ライセンス](https://docs.api.met.no/doc/License.html)、[Open-Meteo予報API](https://open-meteo.com/en/docs)、[利用条件](https://open-meteo.com/en/terms)。MET Norwayを出典表示し、CC BY 4.0に基づく分類・日別集計である旨を示します。Open-Meteo無料APIの商用利用を有効にする変更はありません。
 
+## Bakery Hub Recovery（G580でのバックアップ）
+
+既存の全量バックアップガードを使い、G580で暗号化取得・取得元の記録・完全復号検証・暗号化USBへの保存と再読取照合を一括実行する運用CLIです。合成データでの検証と実機での導入は別の段階です。[Phase 1の操作ガイド](docs/bakery-hub-recovery.md)を参照してください。
+
 ## 商品・写真・レシピのCSVバックアップ
 
 独立CLI `data_vault.py` は、Adminの商品名・単価・分類・販売状態・表示順・写真、レシピ・材料・商品との対応だけをローカルへ保存し、スキーマ準備済みの空Admin Datasetへ復元します。管理画面やDocker起動処理には組み込みません。既定はdry-runで、書込には復元先Datasetの明示確認が必要です。内部IDを対応づけ直し、途中失敗は全体rollback、保存後はDBから読み戻して照合します。
