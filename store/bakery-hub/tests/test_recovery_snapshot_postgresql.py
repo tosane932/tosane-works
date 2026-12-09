@@ -181,6 +181,17 @@ def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp
 
     settings = recovery.Settings(tmp_path / "no-source-settings", identity.parent.parent)
     monkeypatch.setattr(recovery, "mounted_usb", usb)
+    # The real CLI guard runs in a child process. Set only its fixture directory,
+    # keeping the archive checks and command-line arguments identical to G580.
+    synthetic_guard = tmp_path / "verify_fixture.py"
+    synthetic_guard.write_text(
+        "from pathlib import Path\nimport sys\n"
+        f"sys.path.insert(0, {str(Path(guard.__file__).resolve().parent)!r})\n"
+        "import production_backup_guard as guard\n"
+        f"guard.BACKUP_DIR = Path({str(folder)!r})\n"
+        "guard.main()\n"
+    )
+    monkeypatch.setattr(recovery, "GUARD_SCRIPT", synthetic_guard)
     # Only this synthetic CI fixture can bypass the G580 RAM/swap check.
     monkeypatch.setattr(recovery_restore, "require_memory", lambda: None)
     monkeypatch.delenv("PGSERVICEFILE")
@@ -188,8 +199,11 @@ def test_docker_restores_without_source_and_cleans_up(acquired, monkeypatch, tmp
     monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
     monkeypatch.setattr(recovery, "live_identity", lambda *args: pytest.fail("source contact"))
     events = []
-    result = recovery_restore.restore_backup(settings, archive.name, confirmed=True,
-                                             notify=lambda stage, _: events.append(stage))
+    try:
+        result = recovery_restore.restore_backup(settings, archive.name, confirmed=True,
+                                                 notify=lambda stage, _: events.append(stage))
+    except recovery.RecoveryError as error:
+        pytest.fail(f"Synthetic isolated restore stopped at {events}: {error.code}")
     assert result.status == "matched"
     assert events == ["archive_checked", "isolated_ready", "restored", "restore_checked"]
     saved = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
