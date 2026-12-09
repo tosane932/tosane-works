@@ -237,6 +237,32 @@ def test_publication_status_and_pdf_are_real_readable_and_public(client):
         assert abs(float(page.mediabox.height) - 841.89) < 1
 
 
+def test_practice_textbook_has_its_own_cover_and_two_downloads(client):
+    document = _document(client.get('/system-overview'))
+    practice = document.select_one('#practice-textbook')
+    assert 'モグラ先生のプログラミング教室' in practice.get_text()
+    assert '実践編 改訂版' in practice.get_text()
+    assert '全7部・40話・320ページのフルカラー教科書' in practice.get_text()
+    assert '電子書籍版（EPUB）とPDF版を無料でダウンロードできます。' in practice.get_text()
+    cover = practice.select_one('img')
+    assert cover['alt']
+    image = client.get(cover['src'])
+    assert image.status_code == 200
+    assert image.mimetype == 'image/webp'
+    assert image.data[8:12] == b'WEBP'
+
+    prefix = ('https://github.com/tosane932/tosane-works/releases/download/'
+              'bakery-hub-practice-textbook-revised-v1/Mole_Teacher_Bakery_Hub_Revised')
+    downloads = practice.select('.overview-practice-downloads a')
+    assert [link['href'] for link in downloads] == [f'{prefix}.epub', f'{prefix}.pdf']
+    assert [link.get_text(' ', strip=True).split(' ', 1)[0] for link in downloads] == [
+        'EPUB版をダウンロード', 'PDF版をダウンロード',
+    ]
+    assert practice.select_one('a[href$="bakery-hub-system-guide.pdf"]') is None
+    assert document.select_one('#textbook a[href$="bakery-hub-system-guide.pdf"]')
+    assert practice.select_one('a[href="#implementation"]')
+
+
 def test_scrubber_adapts_to_document_chapter_count():
     source = (Path(app_module.app.root_path) / 'static/system_overview_scrubber.js').read_text()
     assert 'chapters.length !== 9' not in source
