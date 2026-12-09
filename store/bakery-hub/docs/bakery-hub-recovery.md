@@ -1,8 +1,10 @@
-# Bakery Hub Recovery（Phase 1）
+# Bakery Hub Recovery（Phase 1・2）
 
 **店長の困りごとを、シンプルに解決。** G580で暗号化取得、取得元記録、完全復号、USBの独立コピーと再読取照合を1コマンドで実行します。CLIは `recovery_cli.py`、画面と独立した処理層は `recovery.py`。既存の `production_backup_guard.py` を取得と復号検証に使います。
 
-この段階ではG580用CLIと定期実行の設定例を提供します。実機への導入、隔離先への実復元、取得時と同一スナップショットの全表比較、本番切替、Render APIを用いた期限監視、GUIは別工程です。「バックアップ完了」は取得、原本照合、完全復号、USB上の原本と識別記録の再読取成功を表します。
+G580用CLI、Tkinter画面、起動アイコンと定期実行の設定例を提供します。「バックアップ完了」は暗号化原本の照合、完全復号、USB上の原本と識別記録の再読取成功を表します。隔離先への実復元、取得時と同一スナップショットの全表比較、Render APIによる期限監視は別工程です。
+
+2026年12月9日 JST、Phase 1のコミット `fba9d761ed2c5ce8f88e23531d5391a9390868fa` で、G580と既存USBを使った一括取得・完全復号・照合・同じ世代の再開に利用者から合格報告がありました。Phase 2の導入と、USBが未接続の状態からの実機試験は別途確認します。
 
 ## 初回の準備
 
@@ -19,6 +21,25 @@ python3 recovery_cli.py approve-source example_read_only
 ```
 
 Render管理画面でWebの接続先、外部ホスト、DB名を確認してからDB名を入力します。この操作は接続先の明示確認をローカルに記録します。次回DBが変わったときは、既存の接続設定へ新DBのserviceを登録し、当該serviceについて再確認します。同じservice名でも接続先などの変更を検出すると、取得前に止まります。
+
+## 既存の接続設定を指定する
+
+`--config-dir` をサブコマンドの前に付けると、別の既存ディレクトリにある `pg_service.conf`、`pgpass`、`recovery-source.json` をその場所で参照します。CLIの既定は `~/.config/bakeryhub/` です。既存の認証ファイルのコピー・編集は不要です。所有者と権限、実ファイル・実ディレクトリの検査、取得元の照合、読み取り専用設定とTLS証明書検証は共通です。
+
+`example-existing` は実際に使用する設定ディレクトリ名に置き換えます。接続先の承認が既に有効なら取得元登録を省略できます。
+
+```bash
+python3 recovery_cli.py --config-dir "$HOME/.config/bakeryhub/example-existing" approve-source example_read_only
+python3 recovery_cli.py --config-dir "$HOME/.config/bakeryhub/example-existing" backup
+python3 recovery_gui.py --config-dir "$HOME/.config/bakeryhub/example-existing"
+```
+
+## デスクトップから使う
+
+- Lubuntuの `python3-tk` が必要です。Tkinterの利用可否は `python3 -m tkinter` で確認できます。端末からは `python3 recovery_gui.py` で起動し、`選ぶ…` から既存の設定ディレクトリを指定できます。画面での選択はその起動中に使います。未承認の設定はCLIで照合してから画面の表示を更新します。
+- 取得元、USB接続状態、最新のG580原本取得日時を画面で確認します。USB表示は保護されたマウントの確認で、鍵の有効性やファイルの照合は実行時に検証します。最新時刻はUSBへの保存完了時刻と区別して表示します。
+- `バックアップを実行` で暗号化取得、完全復号検証、USB保存へ進みます。USB未接続で取得した場合は、G580に原本を保全します。USBの接続後に対象世代を選び、`検証・保存を再開` を押せばDBへの再接続なしで再開できます。障害時は原因と対処を日本語で表示し、同じ操作の重複はバックアップ側と画面側の両方で防ぎます。
+- 起動アイコンの設定例は `ops/desktop/bakeryhub-recovery.desktop` です。実機への導入を承認した後、`Exec` のスクリプトを実機の絶対パスに合わせ、必要なら `--config-dir` と設定ディレクトリの絶対パスを追加してから、デスクトップへ配置します。Lubuntu側が実行許可を求めた場合は内容を確認して許可します。アイコンの起動で自動取得や定期実行は始まりません。
 
 ## 日常の操作
 

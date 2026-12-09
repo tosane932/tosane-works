@@ -31,6 +31,12 @@ BACKUP_OUTPUT = re.compile(r"ENCRYPTED: (.+); size=(\d+) bytes; SHA-256=([a-f0-9
 IDENTITY_NAME = "bakeryhub-age-identity.txt"
 RECIPIENT_NAME = "bakeryhub-age-recipient.txt"
 RECORD_SUFFIX = ".source.json"
+PROGRESS = {
+    "source_checked": "取得元を確認しました。",
+    "captured": "暗号化原本と取得元記録をG580に保存しました。",
+    "verified": "SHA-256と完全復号を確認しました。",
+    "copied": "USBへ保存し、原本と取得元記録の再読取照合が一致しました。",
+}
 SOURCE_QUERY = """
 BEGIN READ ONLY;
 SELECT json_build_object(
@@ -52,8 +58,14 @@ class Settings:
     usb: Path
 
     @classmethod
-    def for_g580(cls):
-        return cls(Path.home() / ".config/bakeryhub", Path("/media/tosane/BakeryHub-Key"))
+    def for_g580(cls, config=None):
+        try:
+            folder = (Path.home() / ".config/bakeryhub" if config is None
+                      else Path(config).expanduser().absolute())
+        except (OSError, RuntimeError, ValueError):
+            raise RecoveryError("config_path", "接続設定ディレクトリを特定できません。",
+                                "既存の設定ディレクトリを指定してください。") from None
+        return cls(folder, Path("/media/tosane/BakeryHub-Key"))
 
     @property
     def approval(self):
@@ -72,6 +84,12 @@ class Source:
 @dataclass(frozen=True)
 class BackupResult:
     backup_id: str
+
+
+@dataclass(frozen=True)
+class BackupSummary:
+    backup_id: str
+    acquired_at: datetime
 
 
 class RecoveryError(Exception):
@@ -170,13 +188,13 @@ def approve_source(settings, source, confirmation):
                       replace=True)
 
 
-@contextmanager
-def approved_connection(settings):
+def _approved_profile(settings):
     try:
+        guard.private_directory(settings.config)
         approval = read_private_json(settings.approval)
         source = Source(**approval["source"])
         approved_at = datetime.fromisoformat(approval["approved_at"])
-        if approved_at.utcoffset() is None:
+        if not isinstance(source.service, str) or approved_at.utcoffset() is None:
             raise ValueError
     except (OSError, KeyError, ValueError, TypeError):
         raise RecoveryError("source_approval", "承認済みの取得元がありません。",
@@ -185,6 +203,18 @@ def approved_connection(settings):
     if source != actual:
         raise RecoveryError("source_changed", "承認後に取得元の接続設定が変わりました。",
                             "Render管理画面で現在の接続先を確認し、approve-source で再承認してください。")
+    return source, approval["approved_at"], record
+
+
+def approved_source(settings):
+    """現在のローカル承認を照合する。DB接続や設定ファイルの作成は行わない。"""
+    source, _, _ = _approved_profile(settings)
+    return source
+
+
+@contextmanager
+def approved_connection(settings):
+    source, approved_at, record = _approved_profile(settings)
     # この取得中だけ検証済みの設定を固定する。パスワードは既存の pgpass を使う。
     config = configparser.ConfigParser(interpolation=None)
     config[source.service] = record
@@ -196,7 +226,7 @@ def approved_connection(settings):
         env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
         env.update(PGSERVICEFILE=service.name, PGPASSFILE=str(settings.config / "pgpass"),
                    PGCONNECT_TIMEOUT="10", PGSSLROOTCERT="/etc/ssl/certs/ca-certificates.crt")
-        yield source, approval["approved_at"], env
+        yield source, approved_at, env
 
 
 def run(command, *, env=None, timeout):
@@ -246,8 +276,11 @@ def exclusive_backup(folder):
         yield
 
 
-def acquire(settings, folder, notify):
+def acquire(settings, folder, notify, expected_source=None):
     with approved_connection(settings) as (source, approved_at, env):
+        if expected_source is not None and source != expected_source:
+            raise RecoveryError("source_changed", "画面表示後に承認済みの取得元が変わりました。",
+                                "表示を更新し、取得元のDBを確認してください。")
         before = live_identity(source, env)
         notify("source_checked", None)
         start = now()
@@ -312,6 +345,27 @@ def existing(folder, backup_id):
     return archive, receipt, record
 
 
+def backup_catalog():
+    """再開候補を取得日時の降順で返す。完全復号とSHA-256照合は再開時に行う。"""
+    try:
+        folder = guard.backup_directory()
+    except (OSError, ValueError):
+        raise RecoveryError("local_storage", "G580の保護された保存先を使用できません。",
+                            "BakeryHub-Backup の所有者、権限を確認してください。") from None
+    backups = []
+    for receipt in folder.glob("*.dump.age" + RECORD_SUFFIX):
+        backup_id = receipt.name.removesuffix(RECORD_SUFFIX)
+        try:
+            _, _, record = existing(folder, backup_id)
+            timestamp = datetime.fromisoformat(record["finished_at"])
+            if timestamp.utcoffset() is None:
+                continue
+        except (RecoveryError, KeyError, TypeError, ValueError):
+            continue
+        backups.append(BackupSummary(backup_id, timestamp.astimezone(JST)))
+    return sorted(backups, key=lambda backup: (backup.acquired_at, backup.backup_id), reverse=True)
+
+
 def open_directory(name, *, parent=None):
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
 
@@ -331,6 +385,16 @@ def mounted_usb(path, folder):
         yield fd
     finally:
         os.close(fd)
+
+
+def check_usb(settings):
+    """同じマウントガードでUSBの接続だけを確認する。鍵やアーカイブは読まない。"""
+    try:
+        with mounted_usb(settings.usb, guard.backup_directory()):
+            pass
+    except (OSError, ValueError):
+        raise RecoveryError("usb_status", "USBまたはG580の保存先を確認できません。",
+                            "接続、アンロック、保存先の権限を確認してください。") from None
 
 
 def hash_at(directory, name):
@@ -426,7 +490,7 @@ def verify_and_copy(settings, folder, archive, receipt, record, notify):
     return BackupResult(archive.name)
 
 
-def run_backup(settings, *, resume=False, backup_id=None, notify=None):
+def run_backup(settings, *, resume=False, backup_id=None, notify=None, expected_source=None):
     """通常取得または検証とコピーだけの再開。結果・進捗・失敗理由を呼出側に返す。"""
     if notify is None:
         def notify(stage, backup_id):
@@ -437,7 +501,7 @@ def run_backup(settings, *, resume=False, backup_id=None, notify=None):
             if resume:
                 archive, receipt, record = existing(folder, backup_id)
             else:
-                archive, receipt, record = acquire(settings, folder, notify)
+                archive, receipt, record = acquire(settings, folder, notify, expected_source)
             return verify_and_copy(settings, folder, archive, receipt, record, notify)
     except RecoveryError:
         raise
