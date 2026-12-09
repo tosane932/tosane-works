@@ -61,7 +61,7 @@ python3 recovery_cli.py resume
 
 実データを使う試験は個別承認後に行います。USBを接続し、世代を選んで `隔離復元を検証` を押します。CLIは `verify-restore` に同じ世代IDを引数と `--confirm-backup-id` の両方で指定します。元DBの認証や現在の接続設定は不要です。取得元識別記録とSHA-256、完全復号が確認できた場合だけ一時DBを作成します。
 
-- 復元先はローカルDockerの `postgres:18.6`。ネットワーク・公開ポート・ホストのファイル共有なし、DBのデータ領域は512MiBのtmpfsです。初期化用と復元用のUnixソケット番号を分け、本起動したDBだけを確認します。イメージは事前にローカルに用意します。実行前に空きRAM768MiB以上とスワップ停止を確認します。アプリはスワップ設定やDocker設定を変えません。
+- 復元先はローカルDockerの `postgres:18.7`。ネットワーク・公開ポート・ホストのファイル共有なし、DBのデータ領域は512MiBのtmpfsです。初期化用と復元用のUnixソケット番号を分け、本起動したDBだけを確認します。スワップを止める前に `docker --host unix:///var/run/docker.sock pull postgres:18.7` でイメージを用意します。実行前に空きRAM768MiB以上とスワップ停止を確認します。アプリはスワップ設定やDocker設定を変えません。
 - 元DBと同じ18系を確認し、空の一時DBへ復号ストリームを流します。対象を動的に検出し、各表の行数・多重集合としてのデータSHA-256、制約、インデックス、トリガー、シーケンス、Alembic、外部キーとDatasetの孤児を検証します。外部テーブル、large object、時間範囲外部キーは照合できないため停止します。
 - `隔離復元・取得時点照合済み` は新方式の取得時点と対象の全表・検証対象の構造が一致した状態です。旧世代の `隔離復元済み（元データ比較なし）` は内部整合性の結果です。シーケンスの動くカウンタはMVCCの対象外なので、復元した値を記録し、定義を比べます。権限・所有者、DB外のファイル、全PostgreSQLオブジェクトを完全比較したという意味ではありません。
 - GUIの結果と世代ごとの `.restore.json` を確認します。通常終了と異常終了の両方で今回のコンテナだけを後処理し、強制中断に備えて40分で停止する構成です。後処理を確認できなければエラーとなるため、既存のG580隔離復元手順でコンテナ停止・削除を確認してからスワップを戻してください。
@@ -71,13 +71,15 @@ python3 recovery_cli.py resume
 
 ### SQLSTATE 22023の追加診断を1回で取得する
 
-2026年12月9日 JST、`158d1f10715286dd7b8ae057103afdf25ddbcc5c` でG580の旧世代の再試験は `restore_stream / pg_restore / 1 / 22023` で停止しました。18.6の `setval` の通常の範囲外エラーは `22003` です。合成試験では、同じ `22023` が設定値とJSON関数の引数の両方で発生します。対象世代の原因は以下の診断で切り分けます。
+2026年12月9日 JST、G580の旧世代の復元は `restore_stream / pg_restore / 1 / 22023` で停止しました。診断版 `c5e263e1e5d6d49610737dffb0493aaa9a1a03a0` で、PostgreSQL 18.7の取得元から `pg_dump 18.6` で取得した原本の目次219番に、内部の列オプション `pg_attver` が入っていることを読み取りで確認しました。18.6はこのオプションを拒否し、18.7は同じダンプを受理します。隔離復元先を18.7へ更新し、暗号化原本をそのまま再検証します。
+
+今後18.7から新たにバックアップを取る前に、G580で `pg_dump --version` を確認して18.7のクライアントを使います。アーカイブには取得時に使った `pg_dump` の版が残るため、クライアント更新後も既存世代の診断に使えます。
 
 G580の試験用worktreeの `store/bakery-hub` で、USBをアンロックして実行します。空きRAMを確認し、既存手順でスワップ停止後、`swapon --show` に何も表示されない状態で最後の行を実行します。対象世代の確認と復元先の安全ガードはGUIと共通です。
 
 ```bash
 swapon --show
-docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' postgres:18.6
+docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' postgres:18.7
 backup_id=bakeryhub_20261209_145255_10e3decf33b5.dump.age
 python3 recovery_cli.py verify-restore "$backup_id" --confirm-backup-id "$backup_id" --report-diagnostic
 ```
@@ -96,13 +98,13 @@ python3 recovery_cli.py verify-restore "$backup_id" --confirm-backup-id "$backup
 
 ### DBを起動せずに原本の構成を確認する
 
-2026年12月9日 JST、Phase 3の `7951e5c874f1727ca5938540efbb2a8145f2c839` で、G580の旧世代が隔離DBの準備後に `restore_stream / pg_restore / 1 / sql_error` で停止しました。SQL実行時に何が失敗したかは追加診断中です。過去のG580手動試験は別世代で、ホストの18.6クライアントから内部ブリッジ、TCP 5432、`restore_operator` で18.6へ接続しました。Phase 3は別のネットワークなしコンテナ内で、18.6クライアントとUnixソケット5433、`postgres` を使います。両者とも単一トランザクションでエラー時に停止し、所有者・ACLの復元を省きます。
+過去のG580手動試験は別世代で、ホストの18.6クライアントから内部ブリッジ、TCP 5432、`restore_operator` で18.6へ接続しました。Phase 3はネットワークなしの18.7コンテナ内で、Unixソケット5433と `postgres` を使います。両者とも単一トランザクションでエラー時に停止し、所有者・ACLの復元を省きます。
 
 USBを接続して、G580の試験用worktreeの `store/bakery-hub` で次を実行します。原本のSHA-256、取得元記録、完全復号を照合し、取得元・取得ツールの版とアーカイブ目次の項目種別ごとの件数だけを表示します。DB接続・起動は不要です。設定値や拡張名、SQL、一覧原文は表示せず、制約の成否は隔離復元試験で確認します。
 
 ```bash
 pg_restore --version
-docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' postgres:18.6
+docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}}' postgres:18.7
 python3 - <<'PY'
 from collections import Counter
 import json

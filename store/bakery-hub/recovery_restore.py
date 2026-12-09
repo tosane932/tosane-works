@@ -18,7 +18,7 @@ import recovery_diagnostics as diagnostics
 import recovery_snapshot
 
 
-IMAGE = "postgres:18.6"
+IMAGE = "postgres:18.7"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 PG_ROOT = "/var/lib/postgresql"
 TARGET = "isolated_restore"
@@ -257,7 +257,7 @@ def restore_stream(container, label, archive, identity):
         exc.restore_stage = "restore_preflight"
         raise
     try:
-        # PostgreSQL 18.6 emits the phase and TOC ID at INFO level only.
+        # pg_restore emits the phase and TOC ID at INFO level only.
         # The diagnostic filter discards the verbose progress and object names.
         diagnostics.restore_pipe(
             ["age", "--decrypt", "--identity", str(identity), str(archive)],

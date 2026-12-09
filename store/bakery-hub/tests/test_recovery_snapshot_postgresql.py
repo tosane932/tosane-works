@@ -178,7 +178,25 @@ def acquired(tmp_path, monkeypatch, request):
         recipient.write_bytes(subprocess.check_output(["age-keygen", "-y", str(identity)]))
         recipient.chmod(0o600)
         if migrated:
-            archive, size, digest = guard.encrypted_backup("snapshot_source", SOURCE, SOURCE, True, recipient)
+            with monkeypatch.context() as backup_tool:
+                if fixture_kind == "migrated_legacy_dump":
+                    # The old client connects only to this CI runner's synthetic source
+                    # through the fixture's read-only service configuration.
+                    pipe_commands = guard.pipe_commands
+
+                    def old_client_pipe(producer, consumer, **kwargs):
+                        assert producer[0] == "pg_dump"
+                        command = [
+                            *recovery_restore.DOCKER, "run", "--rm", "--pull=never", "--network=host",
+                            "--env", "PGSERVICEFILE=/tmp/fixture-service", "--env", "PGPASSFILE=/tmp/fixture-pgpass",
+                            "--mount", f"type=bind,source={service},target=/tmp/fixture-service,readonly",
+                            "--mount", f"type=bind,source={pgpass},target=/tmp/fixture-pgpass,readonly",
+                            "--entrypoint", "pg_dump", "postgres:18.6", *producer[1:],
+                        ]
+                        return pipe_commands(command, consumer, **kwargs)
+
+                    backup_tool.setattr(guard, "pipe_commands", old_client_pipe)
+                archive, size, digest = guard.encrypted_backup("snapshot_source", SOURCE, SOURCE, True, recipient)
             baseline = None
         else:
             archive, size, digest, baseline = capture_with_concurrent_writes(env, recipient)
@@ -272,9 +290,11 @@ def offline_restore_settings(acquired, monkeypatch, tmp_path):
 
 
 @pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
-@pytest.mark.parametrize("acquired", ["minimal", "migrated"], indirect=True)
-def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_settings):
-    archive, folder, _, record, tables = acquired
+@pytest.mark.parametrize(("acquired", "old_client"), [
+    ("minimal", False), ("migrated", False), ("migrated_legacy_dump", True),
+], indirect=["acquired"])
+def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_settings, old_client, monkeypatch):
+    archive, folder, identity, record, tables = acquired
     admin = connect(5432, "sales_data_app_test")
     admin.autocommit = True
     try:
@@ -282,6 +302,28 @@ def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_
             cursor.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(SOURCE)))
     finally:
         admin.close()
+
+    if old_client:
+        receipt = folder / (archive.name + recovery.RECORD_SUFFIX)
+        original_receipt = receipt.read_bytes()
+        schema = recovery_diagnostics.restore_pipe(
+            ["age", "--decrypt", "--identity", str(identity), str(archive)],
+            ["pg_restore", "--schema-only", "--file=-"], env=recovery_restore.local_environment(),
+            capture=True, allow_producer_early_exit=True, timeout=60,
+        )
+        assert b"pg_attver=" in schema
+        with monkeypatch.context() as old_target:
+            old_target.setattr(recovery_restore, "IMAGE", "postgres:18.6")
+            with pytest.raises(recovery.RecoveryError, match="隔離DBへの復元で停止"):
+                recovery_restore.restore_backup(offline_restore_settings, archive.name, confirmed=True)
+        failure = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
+        assert failure["archive_versions"] == {"pg_dump_version": "18.6", "source_version": "18.7"}
+        assert failure["diagnostic"]["stage"] == "restore_stream"
+        failed_restore = next(item for item in failure["diagnostic"]["commands"] if item["tool"] == "pg_restore")
+        assert failed_restore["sqlstate"] == "22023"
+        assert failed_restore["context"]["toc_kind"] == "table"
+        assert not recovery_restore.docker("container", "ls", "-aq", "--filter",
+                                           f"label={recovery_restore.ACTIVITY_LABEL}")
 
     events = []
     try:
@@ -303,6 +345,9 @@ def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_
         assert saved["comparison"] == "matched" and len(saved["isolated"]["tables"]) == 7
     assert not recovery_restore.docker("container", "ls", "-aq", "--filter",
                                        f"label={recovery_restore.ACTIVITY_LABEL}")
+    if old_client:
+        assert receipt.read_bytes() == original_receipt
+        assert guard.encrypted_file_digest(archive) == (record["size"], record["sha256"])
 
     if not tables:
         old = copy.deepcopy(record)
@@ -318,7 +363,7 @@ def test_restore_records_postgres_sqlstate_when_target_extension_is_missing(acqu
     archive, folder, _, record, _ = acquired
     docker = recovery_restore.docker
     image = f"bakeryhub-missing-extension-{uuid4().hex}"
-    dockerfile = """FROM postgres:18.6
+    dockerfile = f"""FROM {recovery_restore.IMAGE}
 RUN rm /usr/share/postgresql/18/extension/pgcrypto.control
 """
     docker("build", "--network", "none", "--tag", image, "-", input_text=dockerfile, timeout=120)
@@ -388,7 +433,7 @@ def test_restore_distinguishes_setting_and_function_failures_with_same_sqlstate(
 def test_restore_never_accepts_the_entrypoint_temporary_postmaster(monkeypatch):
     docker = recovery_restore.docker
     image = f"bakeryhub-init-boundary-{uuid4().hex}"
-    dockerfile = """FROM postgres:18.6
+    dockerfile = f"""FROM {recovery_restore.IMAGE}
 RUN printf '%s\\n' '#!/bin/sh' 'touch /tmp/recovery-init-waiting' \\
     'while test ! -e /tmp/recovery-init-release; do sleep 0.1; done' \\
     'rm /tmp/recovery-init-waiting' > /docker-entrypoint-initdb.d/recovery-test.sh \\
