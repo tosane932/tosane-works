@@ -16,7 +16,7 @@ import psycopg2
 import pytest
 
 import production_backup_guard as guard
-from recovery import SOURCE_QUERY
+import recovery
 from test_production_backup_offline import approved
 
 
@@ -29,6 +29,36 @@ pytestmark = pytest.mark.skipif(
 def _connection(port, database):
     return psycopg2.connect(host="127.0.0.1", port=port, dbname=database,
                             user="ci_test_user", password="ci_test_password")
+
+
+def test_psql18_reads_recovery_generated_service_file(tmp_path):
+    assert guard.client_major("psql") == 18
+    config = tmp_path / "config"
+    config.mkdir(mode=0o700)
+    settings = recovery.Settings(config, tmp_path / "unused-usb")
+    service = config / "pg_service.conf"
+    service.write_text("[ci_approved_source]\nhost=dpg-synthetic-a.example-postgres.render.com\n"
+                       "port=5432\ndbname=sales_data_app_test\nuser=ci_test_user\nsslmode=verify-full\n")
+    password = config / "pgpass"
+    password.write_text("127.0.0.1:5432:sales_data_app_test:ci_test_user:ci_test_password\n")
+    for path in (service, password):
+        path.chmod(0o600)
+
+    source = recovery.inspect_source(settings, "ci_approved_source")
+    recovery.approve_source(settings, source, source.database)
+    with recovery.approved_connection(settings) as (approved, _, env):
+        temporary_service = Path(env["PGSERVICEFILE"])
+        assert temporary_service != service
+        # Route only this test connection to the disposable CI server, which has no TLS.
+        result = subprocess.run([
+            "psql", "-X", "-w", "-Aqt", "-v", "ON_ERROR_STOP=1",
+            "--dbname", f"service={approved.service} host=127.0.0.1 sslmode=disable",
+            "-c", "SELECT current_database(), current_setting('transaction_read_only')",
+        ], env=env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "sales_data_app_test|on"
+        assert "sslmode=verify-full" in temporary_service.read_text().splitlines()
+    assert not temporary_service.exists()
 
 
 def _snapshot(connection):
@@ -98,7 +128,7 @@ def test_encrypted_stream_backup_verify_and_isolated_restore(monkeypatch, tmp_pa
 
     identity_check = json.loads(guard.run(
         "psql", "-X", "-w", "-Aqt", "-v", "ON_ERROR_STOP=1",
-        "--dbname", "service=ci_backup_source", "-c", SOURCE_QUERY,
+        "--dbname", "service=ci_backup_source", "-c", recovery.SOURCE_QUERY,
     ))
     assert identity_check["database"] == "sales_data_app_test"
     assert identity_check["address"] == expected_address

@@ -190,7 +190,8 @@ def approved_connection(settings):
     config[source.service] = record
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=settings.config,
                                      prefix=".recovery-service-") as service:
-        config.write(service)
+        # libpq のサービスファイルでは接続オプション名の直後に = が必要。
+        config.write(service, space_around_delimiters=False)
         service.flush()
         env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
         env.update(PGSERVICEFILE=service.name, PGPASSFILE=str(settings.config / "pgpass"),
