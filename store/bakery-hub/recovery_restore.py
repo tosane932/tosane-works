@@ -257,9 +257,12 @@ def restore_stream(container, label, archive, identity):
         exc.restore_stage = "restore_preflight"
         raise
     try:
+        # PostgreSQL 18.6 emits the phase and TOC ID at INFO level only.
+        # The diagnostic filter discards the verbose progress and object names.
         diagnostics.restore_pipe(
             ["age", "--decrypt", "--identity", str(identity), str(archive)],
-            [*DOCKER, "exec", "-i", "--env", f"PGAPPNAME={RESTORE_APPLICATION}", container, "pg_restore",
+            [*DOCKER, "exec", "-i", "--env", f"PGAPPNAME={RESTORE_APPLICATION}", "--env", "LC_ALL=C",
+             container, "pg_restore", "--verbose",
              "--single-transaction", "--exit-on-error", "--no-owner", "--no-acl",
              "-h", "/var/run/postgresql", "-p", RESTORE_SOCKET_PORT, "-U", "postgres", "-d", TARGET],
             env=local_environment(), timeout=900,
