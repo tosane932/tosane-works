@@ -8,6 +8,7 @@ import subprocess
 import pytest
 
 import recovery
+import recovery_diagnostics as diagnostics
 import recovery_restore
 from test_recovery import ARCHIVE, SERVICE, approve, fake_tools, setup
 
@@ -131,3 +132,44 @@ def test_cleanup_after_start_error(monkeypatch):
         with recovery_restore.isolated_container():
             pytest.fail("unexpected sandbox")
     assert len(cleanup) == 1 and len(cleanup[0]) == 32
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_restore_report_keeps_precise_stage_and_exit_without_altering_original(setup, monkeypatch,
+                                                                                     cleanup_fails):
+    approve(setup)
+    fake_tools(setup, monkeypatch)
+    recovery.run_backup(setup.settings)
+    archive = setup.folder / ARCHIVE
+    original = archive.read_bytes()
+    record = json.loads((setup.folder / (ARCHIVE + recovery.RECORD_SUFFIX)).read_text())
+    monkeypatch.setattr(recovery_restore, "verify_archive", lambda *args: None)
+    monkeypatch.setattr(recovery_restore, "require_memory", lambda: None)
+    monkeypatch.setattr(recovery_restore.guard, "client_major", lambda tool: 18)
+    monkeypatch.setattr(recovery_restore, "inspect_container", lambda *args: None)
+    monkeypatch.setattr(recovery_restore, "ensure_empty", lambda *args: None)
+    monkeypatch.setattr(recovery_restore, "docker",
+                        lambda *args: "sha256:" + "b" * 64 if args[0] == "image" else "c" * 64)
+
+    def stream(*args):
+        raise diagnostics.CommandFailure(diagnostics.CommandStatus("pg_restore", 1, "extension_unavailable"))
+
+    def cleanup(label):
+        if cleanup_fails:
+            raise recovery.RecoveryError("restore_cleanup", "後処理失敗", "削除を確認")
+
+    monkeypatch.setattr(recovery_restore, "restore_stream", stream)
+    monkeypatch.setattr(recovery_restore, "remove_owned", cleanup)
+    with pytest.raises(recovery.RecoveryError):
+        recovery_restore.restore_backup(setup.settings, ARCHIVE, confirmed=True)
+    saved = recovery.operation_record(setup.folder, record, recovery.RESTORE_SUFFIX)
+    primary = {"stage": "restore_stream", "category": "extension_unavailable", "commands": [
+        {"tool": "pg_restore", "exit_code": 1, "category": "extension_unavailable"},
+    ]}
+    assert saved["status"] == "failed"
+    if cleanup_fails:
+        assert saved["previous_failure"] == primary
+        assert saved["diagnostic"]["stage"] == "cleanup"
+    else:
+        assert saved["diagnostic"] == primary
+    assert archive.read_bytes() == original

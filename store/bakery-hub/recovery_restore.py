@@ -22,6 +22,8 @@ IMAGE = "postgres:18.6"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 PG_ROOT = "/var/lib/postgresql"
 TARGET = "isolated_restore"
+INIT_SOCKET_PORT = "5432"
+RESTORE_SOCKET_PORT = "5433"
 ACTIVITY_LABEL = "bakeryhub.recovery"
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
@@ -34,6 +36,7 @@ EMPTY_TARGET = """
 SELECT json_build_object(
   'database', current_database(), 'major', current_setting('server_version_num')::integer / 10000,
   'socket', inet_server_addr() IS NULL, 'path', current_setting('data_directory'),
+  'port', current_setting('port'),
   'sessions', (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()),
   'empty', NOT EXISTS(SELECT FROM pg_namespace WHERE nspname !~ '^pg_'
                      AND nspname NOT IN ('public','information_schema'))
@@ -53,6 +56,12 @@ STAGE_LABELS = {
 class RestoreResult:
     backup_id: str
     status: str
+
+
+class TargetCheckError(ValueError):
+    def __init__(self, category):
+        super().__init__("The isolated restore target did not pass its checks")
+        self.category = category
 
 
 def local_environment():
@@ -115,21 +124,29 @@ def inspect_container(container, label):
             or host["LogConfig"]["Type"] != "none" or host["Binds"]
             or set(host["Tmpfs"] or {}) != set(TMPFS)
             or any(m["Type"] != "tmpfs" or m["Destination"] not in TMPFS for m in data["Mounts"])):
-        raise ValueError("Invalid restore sandbox")
+        raise TargetCheckError("isolation_mismatch")
     return data
 
 
 def target_client(container):
     return ("exec", "-i", container, "psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
-            "-h", "/var/run/postgresql", "-U", "postgres", "-d", TARGET)
+            "-h", "/var/run/postgresql", "-p", RESTORE_SOCKET_PORT, "-U", "postgres", "-d", TARGET)
 
 
 def ensure_empty(container, label):
     inspect_container(container, label)
     data = json.loads(docker(*target_client(container), "-c", EMPTY_TARGET, timeout=5))
     if data != {"database": TARGET, "major": 18, "socket": True, "path": PG_ROOT + "/18/docker",
-                "sessions": 1, "empty": True}:
-        raise ValueError("Restore target is not the empty PostgreSQL 18 sandbox")
+                "port": RESTORE_SOCKET_PORT, "sessions": 1, "empty": True}:
+        category = "target_identity_mismatch"
+        if isinstance(data, dict):
+            if data.get("major") != 18:
+                category = "target_version_mismatch"
+            elif data.get("empty") is False:
+                category = "target_not_empty"
+            elif isinstance(data.get("sessions"), int) and data["sessions"] != 1:
+                category = "target_sessions_unexpected"
+        raise TargetCheckError(category)
 
 
 def remove_owned(label):
@@ -175,8 +192,12 @@ def isolated_container():
             "--read-only", "--log-driver", "none", "--user", "999:999", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges=true", *mounts,
             "--env", "POSTGRES_HOST_AUTH_METHOD=trust", "--env", f"POSTGRES_DB={TARGET}",
+            # The image appends PGPORT to the temporary init server's options.
+            # Only the final postmaster owns the restore socket suffix.
+            "--env", f"PGPORT={INIT_SOCKET_PORT}",
             "--entrypoint", "/usr/bin/timeout", image, "--signal=TERM", "--kill-after=15s", "40m",
-            "docker-entrypoint.sh", "postgres", "-c", "listen_addresses=", "-c", "logging_collector=off",
+            "docker-entrypoint.sh", "postgres", "-p", RESTORE_SOCKET_PORT,
+            "-c", "listen_addresses=", "-c", "logging_collector=off",
         )
         if not CONTAINER_ID.fullmatch(container):
             raise ValueError("Invalid Docker container ID")
@@ -212,7 +233,8 @@ def restore_stream(container, label, archive, identity):
     diagnostics.restore_pipe(
         ["age", "--decrypt", "--identity", str(identity), str(archive)],
         [*DOCKER, "exec", "-i", container, "pg_restore", "--single-transaction", "--exit-on-error",
-         "--no-owner", "--no-acl", "-h", "/var/run/postgresql", "-U", "postgres", "-d", TARGET],
+         "--no-owner", "--no-acl", "-h", "/var/run/postgresql", "-p", RESTORE_SOCKET_PORT,
+         "-U", "postgres", "-d", TARGET],
         env=local_environment(), timeout=900,
     )
 
@@ -317,7 +339,7 @@ def failure_details(stage, error):
     failure = error.__cause__ if isinstance(error.__cause__, (diagnostics.CommandFailure,
                                                             guard.ArchiveValidationError)) else error
     fallback = error.code if isinstance(error, recovery.RecoveryError) else "precondition_or_output_invalid"
-    if isinstance(failure, guard.ArchiveValidationError):
+    if isinstance(failure, (guard.ArchiveValidationError, TargetCheckError)):
         fallback = failure.category
     elif isinstance(failure, subprocess.CalledProcessError) and stage == "client_version":
         failure = diagnostics.CommandFailure(diagnostics.CommandStatus("pg_restore", failure.returncode,
