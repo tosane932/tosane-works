@@ -1,6 +1,24 @@
-<div id="practice-textbook">
-<h3>実践編で学ぶ</h3>
-<p>「モグラ先生のプログラミング教室」改訂版は、実際の画面とコードを題材にPythonとWeb開発を学ぶ40話の教材です。第1話でメモの保存を見てからPythonの基礎へ進み、販売・店舗運営・品質保証まで順に扱います。</p>
+<section id="practice-textbook" aria-labelledby="practice-textbook-heading">
+<div class="overview-practice-card">
+    <img class="overview-practice-cover"
+         src="{{ url_for('static', filename='docs/bakery-hub-practice-cover.webp') }}"
+         alt="モグラ先生と動物の生徒たちが集まる教室の表紙イラスト"
+         width="600" height="847" loading="lazy" decoding="async">
+    <div>
+        <h3 id="practice-textbook-heading">実践編で学ぶ</h3>
+        <h4 class="overview-practice-title">モグラ先生のプログラミング教室<br>実践編 改訂版</h4>
+        <p><strong>全7部・40話・320ページのフルカラー教科書</strong>です。変数や関数などPythonの基礎から、Webアプリケーション開発、データベース、会計・返金・売上分析、セキュリティ、テスト、運用まで学びます。はじめてコードを読む方が、実装を読み解き、変更やテストを考えられる中級段階へ進める構成です。</p>
+        <p>モグラ先生と動物の生徒たちの授業では、イラスト・図解・実際の画面とともに、Bakery Hubのソースコードを読みます。Flask、SQLAlchemy、pytestなど、Bakery Hubで使われている技術を実際の処理に結びつけて学びます。</p>
+        <p>行番号付きのコードと演習で、どの順番で処理が実行され、入力した値がどこへ渡り、どう保存・表示されるかを追います。一行ずつ動きを確かめながら、処理の構造と動作原理を理解することを重視しています。</p>
+        <p>電子書籍版（EPUB）とPDF版を無料でダウンロードできます。</p>
+        {% set release_assets = 'https://github.com/tosane932/tosane-works/releases/download/bakery-hub-practice-textbook-revised-v1/' %}
+        <div class="overview-practice-downloads">
+            <a class="overview-guide-link" href="{{ release_assets }}Mole_Teacher_Bakery_Hub_Revised.epub">EPUB版をダウンロード <small>約135 MB</small></a>
+            <a class="overview-guide-link" href="{{ release_assets }}Mole_Teacher_Bakery_Hub_Revised.pdf">PDF版をダウンロード <small>約33 MB</small></a>
+        </div>
+        <p class="overview-practice-format">固定レイアウトEPUBは対応アプリでページをめくれます。縦向きでは1ページ、横向きでは対応アプリで見開き表示になります。Kindleアプリでの表示は確認中です。</p>
+    </div>
+</div>
 <p>同じ話数で復習できるよう、主要な実装と授業の対応を示します。</p>
 <dl class="overview-guide-features">
 <dt>第1話　メモに名前がつくまで</dt>
@@ -18,4 +36,4 @@
 </dl>
 <p class="overview-note">実践編が参照するコードは <code>e65f31fe53af1716eae992a8619dd7b1c464a4aa</code>。授業の画像は基準版を検証環境で動かしたものです。</p>
 <p><a href="#implementation">対応する実装の解説を読む</a></p>
-</div>
+</section>

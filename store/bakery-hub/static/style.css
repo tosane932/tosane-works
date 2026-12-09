@@ -9300,4 +9300,52 @@ body.shop-task-reorder-lock .shop-task-card {
 .system-overview-page .overview-guide-features dt { border-top: 1px solid #d6cbbc; padding-top: 16px; }
 .system-overview-page .overview-guide-features dd { margin-bottom: 16px; }
 .system-overview-page .overview-guide-link { display: inline-flex; align-items: center; min-height: 48px; padding: 8px 14px; border: 1px solid currentColor; border-radius: 8px; box-sizing: border-box; }
+.system-overview-page .overview-practice-card {
+    display: grid;
+    grid-template-columns: minmax(0, 11rem) minmax(0, 1fr);
+    align-items: start;
+    gap: clamp(1rem, 3vw, 2rem);
+    margin-block: 1.75rem 1rem;
+    padding: clamp(1rem, 3vw, 1.5rem);
+    border: 1px solid #d6cbbc;
+    border-radius: 12px;
+    background: #fbf7ed;
+}
+.system-overview-page .overview-practice-cover {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 5px;
+}
+.system-overview-page .overview-practice-title {
+    margin: 0 0 12px;
+    color: #214c3d;
+    font-size: 1.25rem;
+    line-height: 1.45;
+}
+.system-overview-page .overview-practice-downloads {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.system-overview-page .overview-practice-downloads a {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    max-width: 100%;
+    background: #fff;
+    font-weight: 600;
+}
+.system-overview-page .overview-practice-downloads small {
+    font-weight: normal;
+    white-space: nowrap;
+}
+.system-overview-page .overview-practice-format {
+    margin-bottom: 0;
+    font-size: .9rem;
+}
+@media (max-width: 42rem) {
+    .system-overview-page .overview-practice-card { grid-template-columns: minmax(0, 1fr); }
+    .system-overview-page .overview-practice-cover { width: min(100%, 10rem); }
+}
 .system-overview-page #textbook { min-height: calc(100svh - var(--overview-anchor-offset, 100px)); box-sizing: border-box; }
