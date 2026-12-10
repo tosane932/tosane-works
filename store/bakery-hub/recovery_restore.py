@@ -411,11 +411,15 @@ def _verify(settings, folder, archive, record, notify):
                 restore_stream(container, label, archive, identity)
                 notify("restored", archive.name)
                 stage = "manifest_sql"
+                baseline = record.get("snapshot")
+                algorithm = baseline["algorithm"] if baseline else recovery_snapshot.ALGORITHM
                 actual = recovery_snapshot.parse_manifest(
-                    docker(*target_client(container), "-f", "-", input_text=recovery_snapshot.isolated_sql(), timeout=900),
+                    docker(*target_client(container), "-f", "-",
+                           input_text=recovery_snapshot.isolated_sql(algorithm), timeout=900),
+                    algorithm,
                 )
                 stage = "manifest_compare"
-                comparison, problems = recovery_snapshot.compare(record.get("snapshot"), actual, revision)
+                comparison, problems = recovery_snapshot.compare(baseline, actual, revision)
                 stage = "cleanup"
         report = {"status": ("failed" if problems else "matched" if comparison == "matched" else "validated"),
                   "comparison": comparison, "problems": problems, "isolated": actual}

@@ -8,14 +8,15 @@ import selectors
 import subprocess
 
 
-ALGORITHM = "pg18-record-sha256-v1"
+LEGACY_ALGORITHM = "pg18-record-sha256-v1"
+ALGORITHM = "pg18-record-sha256-v2"
 MANIFEST_SQL = Path(__file__).resolve().parent / "docs/g580-recovery-manifest.sql"
 BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;"
 SNAPSHOT_NAME = re.compile(r"[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
-def parse_manifest(output):
+def parse_manifest(output, algorithm=ALGORITHM):
     revisions, tables, objects, orphans, sequences = [], [], {}, [], []
     unsupported = 0
     for line in output.splitlines():
@@ -41,12 +42,13 @@ def parse_manifest(output):
     tables.sort(key=lambda row: (row["schema"], row["name"]))
     orphans.sort(key=lambda row: (row["schema"], row["table"], row["check"], row["count"]))
     sequences.sort(key=lambda row: (row["schema"], row["name"]))
-    return {"algorithm": ALGORITHM, "revision": revisions[0], "tables": tables,
+    return {"algorithm": algorithm, "revision": revisions[0], "tables": tables,
             "objects": objects, "orphans": orphans, "sequence_states": sequences}
 
 
 def validate_baseline(manifest, revision):
-    if not isinstance(manifest, dict) or manifest.get("algorithm") != ALGORITHM or manifest.get("revision") != revision:
+    if (not isinstance(manifest, dict) or manifest.get("algorithm") not in (LEGACY_ALGORITHM, ALGORITHM)
+            or manifest.get("revision") != revision):
         raise ValueError("Unrecognized snapshot manifest")
     tables = manifest["tables"]
     if not isinstance(tables, list) or not tables:
@@ -95,13 +97,16 @@ def capture(service, env, run):
     connection = f"service={service}"
     with exported_snapshot(connection, env) as token:
         output = run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-v", "isolated=false",
+                      "-v", "canonical_checks=true",
                       "-d", connection, "-c", BEGIN, "-c", f"SET TRANSACTION SNAPSHOT '{token}';",
                       "-f", str(MANIFEST_SQL), "-c", "COMMIT;"], env=env, timeout=900)
         yield token, parse_manifest(output)
 
 
-def isolated_sql():
-    return BEGIN + "\n\\set isolated true\n" + MANIFEST_SQL.read_text(encoding="utf-8") + "\nCOMMIT;\n"
+def isolated_sql(algorithm=ALGORITHM):
+    canonical = "true" if algorithm == ALGORITHM else "false"
+    return (BEGIN + f"\n\\set isolated true\n\\set canonical_checks {canonical}\n"
+            + MANIFEST_SQL.read_text(encoding="utf-8") + "\nCOMMIT;\n")
 
 
 def compare(baseline, actual, revision):
@@ -120,7 +125,7 @@ def compare(baseline, actual, revision):
     if baseline is None:
         comparison = "unavailable"
     else:
-        matched = all(baseline[k] == actual[k] for k in ("tables", "objects", "orphans"))
+        matched = all(baseline[k] == actual[k] for k in ("algorithm", "tables", "objects", "orphans"))
         comparison = "matched" if matched else "mismatch"
         if not matched:
             problems.append("取得時点の表・構造・参照照合")

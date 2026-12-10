@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 import copy
-from datetime import date
+from datetime import UTC, date, datetime
 import os
 from pathlib import Path
 import subprocess
@@ -18,7 +18,7 @@ import pytest
 import production_backup_guard as guard
 from models import (
     DailySales, Dataset, Product, RegisterPriceHistory, RegisterProduct, RegisterTransaction,
-    RegisterTransactionLine, ShopStaff, db,
+    RegisterTransactionLine, ShopShift, ShopStaff, db,
 )
 import recovery
 import recovery_diagnostics
@@ -58,7 +58,11 @@ def prepare_source(db):
     with connect(5432, db) as connection:
         with connection.cursor() as cursor:
             cursor.execute("""
-                CREATE TABLE datasets(id integer PRIMARY KEY);
+                CREATE TABLE datasets(
+                    id integer PRIMARY KEY,
+                    kind varchar NOT NULL DEFAULT 'admin',
+                    CONSTRAINT synthetic_kind CHECK (kind IN ('admin', 'guest'))
+                );
                 CREATE TABLE products(id serial PRIMARY KEY, dataset_id integer REFERENCES datasets(id), value json);
                 CREATE TABLE daily_sales(id integer PRIMARY KEY, product_id integer REFERENCES products(id));
                 CREATE TABLE alembic_version(version_num text PRIMARY KEY);
@@ -102,14 +106,17 @@ def prepare_migrated_source(database):
             sale = RegisterTransaction(dataset_id=owner.id, submission_key=uuid4(), request_digest="a" * 64,
                                        business_date=date(2026, 12, 1), kind="sale",
                                        total_yen=780, received_yen=1000, change_yen=220)
-            db.session.add_all((product, sale))
+            staff = ShopStaff(dataset_id=owner.id, display_name="fixture staff", role="sales")
+            db.session.add_all((product, sale, staff))
             db.session.flush()
             db.session.add(RegisterPriceHistory(dataset_id=owner.id, register_product_id=product.id,
                                                 event="created", new_price_yen=390))
             db.session.add(RegisterTransactionLine(dataset_id=owner.id, transaction_id=sale.id,
                                                   register_product_id=product.id, product_name_snapshot=product.name,
                                                   unit_price_yen=390, quantity=2, line_total_yen=780))
-            db.session.add(ShopStaff(dataset_id=owner.id, display_name="fixture staff", role="sales"))
+            db.session.add(ShopShift(dataset_id=owner.id, staff_id=staff.id, business_date=date(2026, 12, 1),
+                                     status="work", starts_at=datetime(2026, 12, 1, 0, tzinfo=UTC),
+                                     ends_at=datetime(2026, 12, 1, 8, tzinfo=UTC)))
             db.session.commit()
         finally:
             db.session.remove()
@@ -262,6 +269,15 @@ def test_exported_snapshot_dump_keeps_original_rows_despite_live_writes(acquired
         assert actual["sequence_states"][0]["last_value"] == 2  # Sequence state is outside the snapshot.
         with connect(5433, TARGET) as restored:
             with restored.cursor() as cursor:
+                cursor.execute("ALTER TABLE datasets DROP CONSTRAINT synthetic_kind, "
+                               "ADD CONSTRAINT synthetic_kind CHECK (kind IN ('admin', 'visitor'))")
+        changed_rule = inspect_synthetic(TARGET)
+        assert changed_rule["tables"] == actual["tables"]
+        assert changed_rule["objects"]["constraint"]["count"] == actual["objects"]["constraint"]["count"]
+        assert changed_rule["objects"]["constraint"]["sha256"] != actual["objects"]["constraint"]["sha256"]
+        assert recovery_snapshot.compare(record["snapshot"], changed_rule, "synthetic-revision")[0] == "mismatch"
+        with connect(5433, TARGET) as restored:
+            with restored.cursor() as cursor:
                 cursor.execute("""UPDATE products SET value='{"key":2}'""")
                 cursor.execute("ALTER TABLE training.composite_child DISABLE TRIGGER ALL")
                 cursor.execute("INSERT INTO training.composite_child VALUES (3,NULL)")
@@ -358,6 +374,7 @@ def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_
         assert {item["name"] for item in saved["isolated"]["tables"]} == tables
         rows = {item["name"]: item["rows"] for item in saved["isolated"]["tables"]}
         assert rows["register_price_history"] == rows["register_transactions"] == rows["register_transaction_lines"] == 1
+        assert rows["products"] == rows["daily_sales"] == rows["shop_staff"] == rows["shop_shifts"] == 1
         assert saved["isolated"]["revision"] == record["before"]["revision"]
         if comparison == "matched":
             assert saved["archive_versions"] == recovery.recorded_archive_versions(record)

@@ -63,6 +63,19 @@ def test_older_catalog_entries_keep_their_usb_status_across_restarts(setup, monk
     assert recovery.backup_catalog()[0].usb_at is None
 
 
+def test_legacy_manifest_retains_its_own_verification_algorithm():
+    snapshot = recovery.recovery_snapshot
+    baseline = {
+        "algorithm": snapshot.LEGACY_ALGORITHM, "revision": "synthetic",
+        "tables": [{"schema": "public", "name": "datasets", "rows": 1, "sha256": "a" * 64}],
+        "objects": {}, "orphans": [], "sequence_states": [],
+    }
+    snapshot.validate_baseline(baseline, "synthetic")
+    assert "\\set canonical_checks false" in snapshot.isolated_sql(baseline["algorithm"])
+    assert snapshot.compare(baseline, baseline, "synthetic") == ("matched", [])
+    assert snapshot.compare(baseline, baseline | {"algorithm": snapshot.ALGORITHM}, "synthetic")[0] == "mismatch"
+
+
 @pytest.mark.parametrize("defect", ["version", "mismatch", "sha"])
 def test_restore_checks_provenance_or_archive_before_creating_docker(setup, monkeypatch, defect):
     approve(setup)

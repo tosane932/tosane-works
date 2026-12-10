@@ -8,6 +8,11 @@ SET LOCAL bytea_output = 'hex';
 SET LOCAL extra_float_digits = 3;
 SET LOCAL row_security = off;
 
+\if :{?canonical_checks}
+\else
+\set canonical_checks false
+\endif
+
 SELECT json_build_object('kind','revision','value',version_num) FROM public.alembic_version;
 SELECT json_build_object('kind','unsupported','count',count(*) +
     (SELECT count(*) FROM pg_largeobject_metadata))
@@ -50,7 +55,22 @@ WITH objects(category, identity, definition, invalid) AS (
           AND t.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped
     UNION ALL
     SELECT 'constraint',jsonb_build_array(n.nspname,t.relname,y.typname,c.conname)::text,
-           pg_get_constraintdef(c.oid), NOT c.convalidated OR NOT c.conenforced
+           CASE WHEN :canonical_checks AND c.contype='c' THEN (
+             -- pg_dump/reparse flattens nested AND/OR and can move a text[]
+             -- cast to each unbounded varchar literal. Use PostgreSQL's
+             -- precedence-aware rendering, then fold only that literal-array
+             -- form back to an explicit text[] cast. Quoted tokens are consumed
+             -- whole, so SQL-like text inside them is left intact.
+             SELECT string_agg(
+               CASE WHEN parts[2] IS NULL THEN parts[1]
+                    ELSE 'ARRAY[' || regexp_replace(parts[2],
+                         $cast$('(?:[^'\\]|'')*'::character varying)::text$cast$,
+                         $replacement$\1$replacement$, 'g') || ']::text[]' END,
+               '' ORDER BY ordinal)
+             FROM regexp_matches(pg_get_constraintdef(c.oid,true),
+               $token$(\mARRAY\[('(?:[^'\\]|'')*'::character varying::text(?:, '(?:[^'\\]|'')*'::character varying::text)*)\]|[Ee]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|"(?:[^"]|"")*"|.)$token$,
+               'gs') WITH ORDINALITY AS tokens(parts, ordinal)
+           ) ELSE pg_get_constraintdef(c.oid) END, NOT c.convalidated OR NOT c.conenforced
     FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace
     LEFT JOIN pg_class t ON t.oid=c.conrelid LEFT JOIN pg_type y ON y.oid=c.contypid
     WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
