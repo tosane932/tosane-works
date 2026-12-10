@@ -16,7 +16,6 @@ import recovery_schedule as schedule
 
 MAX_BODY = 128 * 1024
 REFRESH = timedelta(hours=1)
-REPEAT = timedelta(days=1)
 EXPIRY_BANDS = (
     (0, "expired", "緊急", "有効期限を経過しています。稼働状態を確認してください"),
     (1, "day1", "緊急", "DB期限が迫っています。移行準備を確認してください"),
@@ -127,19 +126,56 @@ def desktop(title, message, urgent):
                    check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def delivery_failure(error):
+    if isinstance(error, FileNotFoundError):
+        return "command_missing"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "timeout"
+    if isinstance(error, subprocess.CalledProcessError):
+        return "nonzero_exit"
+    return "local_error"
+
+
+def notification_journal(store):
+    return store.get("notifications", {"version": 1, "subjects": {}})
+
+
+def open_alerts(store, render_id):
+    alerts = notification_journal(store)["subjects"]
+    return [alerts[subject] for prefix in ("backup-alert", "expiry", "expiry-api")
+            if (subject := f"{prefix}:{render_id}") in alerts and alerts[subject].get("title")]
+
+
+def clear_notice(store, subject, *, key=None):
+    journal = notification_journal(store)
+    existing = journal["subjects"].get(subject)
+    if existing and (key is None or existing["key"] == key):
+        del journal["subjects"][subject]
+        store.put("notifications", journal)
+
+
 def notify(store, key, subject, title, message, now, *, urgent=False, send=desktop):
-    """Keep one current notification per subject; a new event changes its key."""
-    journal = store.get("notifications", {"version": 1, "subjects": {}})
+    """Record one attempt per active event. A failed delivery remains visible locally."""
+    journal = notification_journal(store)
     previous = journal["subjects"].get(subject)
-    if previous and previous["key"] == key and now - schedule.timestamp(previous["at"]) < REPEAT:
+    if previous and previous["key"] == key:
+        if "title" not in previous:
+            # Existing journals did not distinguish accepted and failed delivery.
+            previous.update(title=title, message=message, delivery="unknown")
+            store.put("notifications", journal)
         return
-    journal["subjects"][subject] = {"key": key, "at": now.isoformat()}
+    item = {"key": key, "at": now.isoformat(), "title": title, "message": message, "delivery": "unknown"}
+    journal["subjects"][subject] = item
     store.put("notifications", journal)
     try:
         send(title, message, urgent)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        store.event("notification_failed", now, subject=subject)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        item.update(delivery="unavailable", reason=delivery_failure(error))
+        store.put("notifications", journal)
+        store.event("notification_failed", now, subject=subject, reason=item["reason"])
     else:
+        item["delivery"] = "accepted"
+        store.put("notifications", journal)
         store.event("notification_sent", now, subject=subject)
 
 
@@ -170,15 +206,21 @@ def cycle(store, *, now=None, reader=fetch, send=desktop):
         if not profile:
             return outcome
         expected = recovery.Source(**profile)
+        alert_subject = f"backup-alert:{expected.render_id}"
+        state = store.get("state", schedule.state_default())
+        previous = notification_journal(store)["subjects"].get(alert_subject, {})
+        if previous.get("key", "").startswith("usb_wait:"):
+            archive = previous["key"].split(":", 2)[-1]
+            if archive not in state["pending"]:
+                clear_notice(store, alert_subject, key=previous["key"])
         if outcome in NOTIFICATIONS and observed_id == expected.render_id:
-            job = store.get("state", schedule.state_default())["jobs"].get(expected.render_id, {})
+            job = state["jobs"].get(expected.render_id, {})
             group = "backup-success" if outcome in {"saved", "usb_resumed"} else "backup-alert"
             title, message = NOTIFICATIONS[outcome]
             if group == "backup-success":
                 key = f"{outcome}:{job.get('backup_id')}"
-                journal = store.get("notifications", {"version": 1, "subjects": {}})
-                journal["subjects"].pop(f"backup-alert:{expected.render_id}", None)
-                store.put("notifications", journal)
+                if outcome == "saved":
+                    clear_notice(store, alert_subject)
             else:
                 key = f"{outcome}:{job.get('reason')}:{job.get('backup_id') or job.get('slot')}"
             notify(store, key, f"{group}:{expected.render_id}", title, message, now,
@@ -196,8 +238,12 @@ def cycle(store, *, now=None, reader=fetch, send=desktop):
                 message += "。Render APIの期限情報を取得できませんでした。"
             notify(store, key, f"expiry:{source.render_id}", info["level"], message, now,
                    urgent=info["level"] in {"緊急", "重要"}, send=send)
+        else:
+            clear_notice(store, f"expiry:{source.render_id}")
         if info["api_problem"] and info["origin"] == "dashboard":
             notify(store, info["api_problem"], f"expiry-api:{source.render_id}", "期限取得を要確認",
                    "Renderの自動期限確認に失敗しました。表示中の期限はDashboardで確認した手動値です。",
                    now, send=send)
+        else:
+            clear_notice(store, f"expiry-api:{source.render_id}")
     return outcome

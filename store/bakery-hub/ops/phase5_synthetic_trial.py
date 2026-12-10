@@ -16,6 +16,8 @@ TESTS = (
     "test_usb_resume_from_existing_archive_without_db_access",
     "test_expiry_",
     "test_notifications_deduplicate",
+    "test_resume_near_calendar_boundary_claims_only_one_slot_after_reopen",
+    "test_failed_expiry_notice_stays_visible_without_repeated_attempts",
 )
 PYTEST_ENTRY = "import sys; sys.path.insert(0, sys.argv.pop(1)); import pytest; sys.exit(pytest.main(sys.argv[1:]))"
 
@@ -111,8 +113,14 @@ def rehearse(directory, commit, stage):
         subprocess.run(["/usr/bin/notify-send", "--app-name=Bakery Hub Recovery",
                         "Bakery Hub Recovery 合成試験", "タイマーから合成試験が完了しました。"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
-    except (OSError, subprocess.SubprocessError):
-        print("TRIAL_NOTIFICATION_UNAVAILABLE", flush=True)
+    except subprocess.TimeoutExpired:
+        print("TRIAL_NOTIFICATION_UNAVAILABLE reason=timeout", flush=True)
+    except subprocess.CalledProcessError as error:
+        print(f"TRIAL_NOTIFICATION_UNAVAILABLE reason=nonzero_exit code={error.returncode}", flush=True)
+    except FileNotFoundError:
+        print("TRIAL_NOTIFICATION_UNAVAILABLE reason=command_missing", flush=True)
+    except OSError:
+        print("TRIAL_NOTIFICATION_UNAVAILABLE reason=local_error", flush=True)
     else:
         print("TRIAL_NOTIFICATION_SENT", flush=True)
     return 0

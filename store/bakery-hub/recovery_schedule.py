@@ -255,7 +255,8 @@ def tick(store, *, now=None):
         # Monotonic civil slots prevent clock rewind or a same-day time edit from repeating an acquisition.
         due = (recent >= timestamp(config["effective_at"])
                and (not saved_slot or timestamp(saved_slot).date() < recent.date()))
-        if job.get("retry_slot") == slot:
+        if (job.get("status") == "busy" and job.get("retry_slot") == saved_slot == slot
+                and recent >= timestamp(config["effective_at"])):
             due = True
         try:
             settings, source = bound_source(store, config)

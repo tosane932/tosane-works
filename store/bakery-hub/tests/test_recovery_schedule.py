@@ -73,6 +73,42 @@ def test_busy_conflict_is_limited_and_never_writes(configured):
     assert not list(setup.folder.glob("*.age"))
 
 
+def test_resume_near_calendar_boundary_claims_only_one_slot_after_reopen(configured, monkeypatch):
+    _, store, _, calls = configured
+    wake = DAY + timedelta(days=4, seconds=58)
+    normal = wake + timedelta(seconds=9)
+    run = recovery.run_backup
+
+    def during_first_run(*args, **kwargs):
+        # An overlapping invocation cannot acquire the scheduling lock.
+        with pytest.raises(recovery.RecoveryError) as failure:
+            schedule.tick(schedule.Store(store.base), now=normal)
+        assert failure.value.code == "schedule_busy"
+        # Persisting the slot precedes the actual archive work.
+        recorded = schedule.Store(store.base).get("state", schedule.state_default())
+        job, = recorded["jobs"].values()
+        assert job["status"] == "running"
+        assert schedule.timestamp(job["slot"]).date() == wake.date()
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(recovery, "run_backup", during_first_run)
+    assert schedule.tick(store, now=wake)[0] == "saved"
+    reopened = schedule.Store(store.base)
+    assert schedule.tick(reopened, now=normal)[0] is None
+    assert schedule.tick(reopened, now=normal + timedelta(minutes=1))[0] is None
+    assert calls.count("acquire") == 1
+
+
+def test_old_busy_retry_does_not_override_schedule_reactivation(configured):
+    setup, store, _, calls = configured
+    with recovery.exclusive_backup(setup.folder):
+        assert schedule.tick(store, now=DAY)[0] == "busy"
+    store.configure(setup.settings, "20:30", False, now=DAY + timedelta(seconds=10))
+    store.configure(setup.settings, "20:30", True, now=DAY + timedelta(seconds=20))
+    assert schedule.tick(schedule.Store(store.base), now=DAY + timedelta(minutes=1))[0] is None
+    assert calls == []
+
+
 def test_config_change_after_pin_is_blocked_before_connecting(configured):
     setup, store, _, calls = configured
     setup.service.write_text(setup.service.read_text().replace("test_reader", "changed_reader"))
@@ -227,6 +263,40 @@ def test_desktop_failure_does_not_turn_success_into_backup_failure(configured):
     assert schedule.report(store, now=DAY)["status"] == "saved"
     assert calls.count("acquire") == 1
     assert any(row["kind"] == "notification_failed" for row in store.history())
+
+
+def test_failed_expiry_notice_stays_visible_without_repeated_attempts(configured):
+    setup, store, source, _ = configured
+    start = DAY - timedelta(minutes=15)
+    monitor.manual(store, setup.settings, (start + timedelta(days=25)).isoformat(), now=start)
+    sent = []
+
+    def unavailable(title, *args):
+        if title == "注意":
+            sent.append(title)
+        raise subprocess.TimeoutExpired("mock-private-output", 5)
+
+    monitor.cycle(store, now=start, send=unavailable)
+    # Same warning on a reopened state, even after the previous cooldown.
+    reopened = schedule.Store(store.base)
+    monitor.cycle(reopened, now=start + timedelta(minutes=1), send=unavailable)
+    monitor.cycle(reopened, now=start + timedelta(days=1), send=unavailable)
+    assert sent == ["注意"]
+    notice, = monitor.open_alerts(reopened, source.render_id)
+    assert notice["delivery"] == "unavailable" and notice["reason"] == "timeout"
+    assert "mock-private-output" not in json.dumps(reopened.history())
+    monitor.manual(store, setup.settings, (start + timedelta(days=60)).isoformat(), now=start + timedelta(days=1))
+    monitor.cycle(reopened, now=start + timedelta(days=1, minutes=1), send=unavailable)
+    assert monitor.open_alerts(reopened, source.render_id) == []
+
+
+def test_unrelated_usb_resume_preserves_latest_failed_alert(configured, monkeypatch):
+    _, store, source, _ = configured
+    outcomes = iter(("failed", "usb_resumed"))
+    monkeypatch.setattr(schedule, "tick", lambda *args, **kwargs: (next(outcomes), source.render_id))
+    monitor.cycle(store, now=DAY, send=lambda *args: None)
+    monitor.cycle(store, now=DAY + timedelta(seconds=9), send=lambda *args: None)
+    assert any(notice["title"] == "バックアップ失敗" for notice in monitor.open_alerts(store, source.render_id))
 
 
 def test_user_units_validate_without_registration():

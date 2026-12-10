@@ -50,6 +50,11 @@ def test_schedule_window_keeps_deadline_source_visible_and_edits_local_settings(
     store = schedule.Store(setup.settings)
     expiry = (schedule.moment() + schedule.timedelta(days=3)).isoformat()
     monitor.manual(store, setup.settings, expiry)
+
+    def no_desktop(*args):
+        raise FileNotFoundError("simulated")
+
+    monitor.cycle(store, send=no_desktop)
     child = gui.ScheduleWindow(root, setup.settings, setup.settings)
     try:
         wait_until(root, lambda: not child.busy)
@@ -57,6 +62,7 @@ def test_schedule_window_keeps_deadline_source_visible_and_edits_local_settings(
         assert "重要" in child.expiry.get()
         assert "Dashboardの手動登録" in child.expiry_text.get()
         assert "現在の承認済みDB　bakery_test" in child.expiry_text.get()
+        assert "重要（デスクトップ通知失敗）" in child.notice_text.get()
         child.enabled.set(True)
         child.clock.set("19:45")
         child.save_button.invoke()

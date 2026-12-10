@@ -47,6 +47,7 @@ class ScheduleWindow:
         self.expiry = tk.StringVar(self.root)
         self.backup_text = tk.StringVar(self.root)
         self.expiry_text = tk.StringVar(self.root)
+        self.notice_text = tk.StringVar(self.root)
 
         panel = ttk.Frame(self.root, padding=18)
         panel.pack(fill="both", expand=True)
@@ -76,6 +77,8 @@ class ScheduleWindow:
         self.refresh_button.pack(side="left", padx=5)
         ttk.Label(panel, textvariable=self.action, justify="left", wraplength=620).grid(
             row=3, column=0, columnspan=2, sticky="w", padx=7, pady=5)
+        ttk.Label(panel, textvariable=self.notice_text, justify="left", wraplength=620,
+                  foreground=COLORS["checking"]).grid(row=4, column=0, columnspan=2, sticky="w", padx=7, pady=5)
         self.watch = self.root.after(100, self.drain)
         self.poll = self.root.after(15000, self.poll_status)
         self.start(self.snapshot)
@@ -87,10 +90,20 @@ class ScheduleWindow:
             source = None
         backup = schedule.report(self.store) # 定期実行に固定したDBの記録。
         scoped = schedule.report(self.store, render_id=source.render_id) if source else None
-        return backup, monitor.status(self.store, source) if source else None, scoped, schedule.timer_status()
+        configured = self.store.config().get("source", {})
+        identifiers = dict.fromkeys((configured.get("render_id"), source.render_id if source else None))
+        alerts = [alert for identifier in identifiers if identifier
+                  for alert in monitor.open_alerts(self.store, identifier)]
+        return backup, monitor.status(self.store, source) if source else None, scoped, schedule.timer_status(), alerts
 
     def fill(self, result):
-        backup, expiry, scoped, timer = result
+        backup, expiry, scoped, timer, alerts = result
+        delivery = {"accepted": "通知サービス受付", "unavailable": "デスクトップ通知失敗",
+                    "unknown": "デスクトップ通知の結果未確認"}
+        self.notice_text.set("\n".join(["要確認の通知", *(
+            f"{alert['title']}（{delivery.get(alert.get('delivery'), delivery['unknown'])}）\n{alert['message']}"
+            for alert in alerts
+        )]) if alerts else "")
         if not self.loaded:
             self.enabled.set(backup["enabled"])
             self.clock.set(backup["clock"])
