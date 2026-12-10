@@ -15,10 +15,11 @@ from uuid import uuid4
 import production_backup_guard as guard
 import recovery
 import recovery_diagnostics as diagnostics
+import recovery_postgres as postgres
 import recovery_snapshot
 
 
-IMAGE = "postgres:18.6"
+IMAGE = "postgres:18.7"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 PG_ROOT = "/var/lib/postgresql"
 TARGET = "isolated_restore"
@@ -26,15 +27,24 @@ INIT_SOCKET_PORT = "5432"
 RESTORE_SOCKET_PORT = "5433"
 RESTORE_APPLICATION = "bakeryhub_restore"
 RESTORE_SQLSTATE = "/tmp/bakeryhub-restore-sqlstate"
-# pg_restore does not print the server SQLSTATE. Retain only the first code from
-# this restore connection, before any server stderr reaches the container log.
+RESTORE_SOURCE = "/tmp/bakeryhub-restore-source"
+SOURCE_PATTERN = "|".join(re.escape(name) for name in sorted(diagnostics.BACKEND_FILES))
+# Capture the first SQLSTATE and optional allowlisted source location from that
+# backend. The PostgreSQL messages themselves do not reach the container log.
 RESTORE_ENTRYPOINT = rf"""
 exec docker-entrypoint.sh "$@" 2> >(
     umask 077
+    state=
+    backend=
     while IFS= read -r line; do
-        if [[ ! -e {RESTORE_SQLSTATE} &&
-              $line =~ ^BAKERYHUB_SQLSTATE[[:space:]]{RESTORE_APPLICATION}[[:space:]]([A-Z0-9]{{5}})[[:space:]](ERROR|FATAL|PANIC): ]]; then
-            printf '%s\n' "${{BASH_REMATCH[1]}}" > {RESTORE_SQLSTATE}
+        if [[ -z $state &&
+              $line =~ ^BAKERYHUB_SQLSTATE[[:space:]]{RESTORE_APPLICATION}[[:space:]]([0-9]+)[[:space:]]([A-Z0-9]{{5}})[[:space:]](ERROR|FATAL|PANIC): ]]; then
+            backend=${{BASH_REMATCH[1]}}
+            state=${{BASH_REMATCH[2]}}
+            printf '%s\n' "$state" > {RESTORE_SQLSTATE}
+        elif [[ -n $state && ! -e {RESTORE_SOURCE} &&
+                $line =~ ^BAKERYHUB_SQLSTATE[[:space:]]{RESTORE_APPLICATION}[[:space:]]$backend[[:space:]]$state[[:space:]]LOCATION:[[:space:]]+[^,]+,[[:space:]]+({SOURCE_PATTERN}):([1-9][0-9]{{0,5}})$ ]]; then
+            printf '%s:%s\n' "${{BASH_REMATCH[1]}}" "${{BASH_REMATCH[2]}}" > {RESTORE_SOURCE}
         fi
     done
 )
@@ -50,6 +60,7 @@ TMPFS = {
 EMPTY_TARGET = """
 SELECT json_build_object(
   'database', current_database(), 'major', current_setting('server_version_num')::integer / 10000,
+  'server_version_num', current_setting('server_version_num')::integer,
   'socket', inet_server_addr() IS NULL, 'path', current_setting('data_directory'),
   'port', current_setting('port'),
   'sessions', (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()),
@@ -62,6 +73,7 @@ STAGE_LABELS = {
     "source_record": "取得元記録の検証", "client_version": "PostgreSQLクライアントの確認",
     "memory": "メモリ・スワップの確認", "usb": "USB・鍵の確認", "archive_verify": "原本の検証・復号",
     "container_prepare": "隔離DBの準備", "restore_preflight": "復元直前の隔離DB確認",
+    "restore_compatibility": "隔離DBとアーカイブの互換性確認",
     "restore_stream": "隔離DBへの復元", "manifest_sql": "復元後の整合性検査",
     "manifest_compare": "取得時点と復元結果の照合", "cleanup": "隔離コンテナの後処理",
 }
@@ -112,6 +124,7 @@ def verify_source(record):
         if before["postgres_major"] != 18:
             raise recovery.RecoveryError("restore_version", "このバックアップのPostgreSQL版には対応していません。",
                                          "現行の隔離環境は18系専用です。対応版の復元手順を確認してください。")
+        recovery.recorded_archive_versions(record)
         ipaddress.ip_address(before["address"])
         if (not guard.DATABASE.fullmatch(before["database"]) or type(before["port"]) is not int
                 or not 1 <= before["port"] <= 65535 or before["tls"] is not True
@@ -149,8 +162,11 @@ def target_client(container):
 
 
 def ensure_empty(container, label):
-    inspect_container(container, label)
+    image_id = inspect_container(container, label)["Image"]
+    if not IMAGE_ID.fullmatch(image_id):
+        raise TargetCheckError("target_image_unknown")
     data = json.loads(docker(*target_client(container), "-c", EMPTY_TARGET, timeout=5))
+    number = data.pop("server_version_num", None) if isinstance(data, dict) else None
     if data != {"database": TARGET, "major": 18, "socket": True, "path": PG_ROOT + "/18/docker",
                 "port": RESTORE_SOCKET_PORT, "sessions": 1, "empty": True}:
         category = "target_identity_mismatch"
@@ -162,6 +178,27 @@ def ensure_empty(container, label):
             elif isinstance(data.get("sessions"), int) and data["sessions"] != 1:
                 category = "target_sessions_unexpected"
         raise TargetCheckError(category)
+    try:
+        version = postgres.server_release(number)
+        if postgres.release(version)[0] != postgres.SUPPORTED_MAJOR:
+            raise ValueError
+    except ValueError:
+        raise TargetCheckError("target_version_mismatch") from None
+    return {"image": IMAGE, "image_id": image_id, "server": version}
+
+
+def check_restore_compatibility(archive_versions, runtime):
+    source, dump = archive_versions["source_version"], archive_versions["pg_dump_version"]
+    if postgres.release(runtime["pg_restore"])[0] != postgres.SUPPORTED_MAJOR:
+        raise recovery.RecoveryError("restore_worker_version", "隔離イメージのpg_restoreが18系ではありません。",
+                                     f"承認済みの {IMAGE} と、その実際のクライアント版を確認してください。")
+    if (postgres.uses_legacy_attribute_dump(source, dump)
+            and postgres.release(runtime["server"]) < postgres.ATTRIBUTE_VERSION_RELEASE):
+        raise recovery.RecoveryError(
+            "restore_pg_attver",
+            f"取得元 {source}・pg_dump {dump} の原本は、隔離DB {runtime['server']} と既知の非互換があります。",
+            f"暗号化原本を保持し、PostgreSQL 18.7以降に対応した隔離イメージで再試験してください（現在の指定: {IMAGE}）。",
+        )
 
 
 def remove_owned(label):
@@ -213,8 +250,8 @@ def isolated_container():
             "--entrypoint", "/usr/bin/timeout", image, "--signal=TERM", "--kill-after=15s", "40m",
             "/bin/bash", "-c", RESTORE_ENTRYPOINT, "bakeryhub-entrypoint", "postgres", "-p", RESTORE_SOCKET_PORT,
             "-c", "listen_addresses=", "-c", "logging_collector=off",
-            "-c", f"log_line_prefix=BAKERYHUB_SQLSTATE %a %e ", "-c", "log_min_messages=error",
-            "-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic", "-c", "lc_messages=C",
+            "-c", f"log_line_prefix=BAKERYHUB_SQLSTATE %a %p %e ", "-c", "log_min_messages=error",
+            "-c", "log_error_verbosity=verbose", "-c", "log_min_error_statement=panic", "-c", "lc_messages=C",
         )
         if not CONTAINER_ID.fullmatch(container):
             raise ValueError("Invalid Docker container ID")
@@ -248,48 +285,68 @@ def restore_stream(container, label, archive, identity):
         exc.restore_stage = "restore_preflight"
         raise
     try:
+        # pg_restore emits the phase and TOC ID at INFO level only.
+        # The diagnostic filter discards the verbose progress and object names.
         diagnostics.restore_pipe(
             ["age", "--decrypt", "--identity", str(identity), str(archive)],
-            [*DOCKER, "exec", "-i", "--env", f"PGAPPNAME={RESTORE_APPLICATION}", container, "pg_restore",
+            [*DOCKER, "exec", "-i", "--env", f"PGAPPNAME={RESTORE_APPLICATION}", "--env", "LC_ALL=C",
+             container, "pg_restore", "--verbose",
              "--single-transaction", "--exit-on-error", "--no-owner", "--no-acl",
              "-h", "/var/run/postgresql", "-p", RESTORE_SOCKET_PORT, "-U", "postgres", "-d", TARGET],
             env=local_environment(), timeout=900,
         )
     except diagnostics.CommandFailure as exc:
         if any(item.tool == "pg_restore" and item.exit_code is not None for item in exc.commands):
-            state = restore_sqlstate(container)
+            state, source = restore_backend_error(container)
             if state:
-                raise diagnostics.restore_sql_failure(exc, state) from None
+                raise diagnostics.restore_sql_failure(exc, state, source) from None
         raise
 
 
-def restore_sqlstate(container):
+def restore_backend_error(container):
     # The stderr filter may finish just after pg_restore exits.
+    state = None
     for attempt in range(4):
         if attempt:
             time.sleep(0.1)
         try:
-            state = docker("exec", container, "/bin/bash", "-c",
-                           f"if test -s {RESTORE_SQLSTATE}; then cat {RESTORE_SQLSTATE}; fi", timeout=2)
+            output = docker("exec", container, "/bin/bash", "-c", (
+                f"if test -s {RESTORE_SQLSTATE}; then cat {RESTORE_SQLSTATE}; fi\n"
+                f"if test -s {RESTORE_SOURCE}; then cat {RESTORE_SOURCE}; fi"
+            ), timeout=2).splitlines()
         except (ValueError, OSError, subprocess.SubprocessError):
-            return None
-        if state in diagnostics.SQLSTATES:
-            return state
-    return None
+            break
+        if output and output[0] in diagnostics.SQLSTATES:
+            state = output[0]
+            if len(output) == 2:
+                return state, output[1]
+    return state, None
 
 
 def verify_archive(archive, record, identity):
     deadline = time.monotonic() + 900
+    versions = {}
 
     def observed_pipe(producer, consumer, **kwargs):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise diagnostics.CommandFailure(diagnostics.CommandStatus("pg_restore", None, "timeout"))
-        return diagnostics.restore_pipe(producer, consumer, env=local_environment(), timeout=remaining, **kwargs)
+        result = diagnostics.restore_pipe(producer, consumer, env=local_environment(), timeout=remaining, **kwargs)
+        if kwargs.get("capture"):
+            versions.update(diagnostics.archive_versions(result))
+        return result
 
     guard.verify_encrypted_archive(archive, identity, record["sha256"], pipe=observed_pipe,
                                    expected_major=record["before"]["postgres_major"],
-                                   expected_database=record["before"]["database"])
+                                   expected_database=record["before"]["database"],
+                                   expected_versions=recovery.recorded_archive_versions(record))
+    try:
+        if any(postgres.release(versions[key])[0] != postgres.SUPPORTED_MAJOR
+               for key in ("source_version", "pg_dump_version")):
+            raise ValueError
+    except (ValueError, KeyError):
+        raise guard.ArchiveValidationError("archive_version_unknown", "Could not confirm PostgreSQL 18 archive releases") from None
+    return versions
 
 
 def restore_backup(settings, backup_id, *, confirmed=False, notify=None):
@@ -310,12 +367,15 @@ def restore_backup(settings, backup_id, *, confirmed=False, notify=None):
 
 def _verify(settings, folder, archive, record, notify):
     error = None
+    versions = {}
+    runtime = {}
     report = {"status": "failed"}
     stage = "source_record"
     try:
         revision = verify_source(record)
         stage = "client_version"
-        if guard.client_major("pg_restore") != 18:
+        runtime["local_pg_restore"] = recovery.local_client_release("pg_restore", env=local_environment())
+        if postgres.release(runtime["local_pg_restore"])[0] != postgres.SUPPORTED_MAJOR:
             raise recovery.RecoveryError("restore_version", "PostgreSQLクライアントの版が一致しません。",
                                          "pg_restore 18系を使ってください。")
         stage = "memory"
@@ -324,8 +384,15 @@ def _verify(settings, folder, archive, record, notify):
         with recovery.mounted_usb(settings.usb, folder) as usb, recovery.usb_identity(usb) as identity:
             stage = "archive_verify"
             try:
-                verify_archive(archive, record, identity)
+                versions = verify_archive(archive, record, identity)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, guard.ArchiveValidationError) and exc.category in {
+                    "archive_version_mismatch", "archive_version_unknown",
+                }:
+                    raise recovery.RecoveryError(
+                        "restore_archive_version", "原本と取得元記録のPostgreSQL版を確認できません。",
+                        "同じ世代の原本と取得元記録を確認してください。対応版の取得手順を運用ガイドで確認できます。",
+                    ) from exc
                 raise recovery.RecoveryError("restore_archive", "SHA-256または完全復号が一致しません。",
                                              "G580原本、取得元記録、USB鍵を確認してください。") from (
                                                  exc if isinstance(exc, (diagnostics.CommandFailure,
@@ -333,16 +400,26 @@ def _verify(settings, folder, archive, record, notify):
             notify("archive_checked", archive.name)
             stage = "container_prepare"
             with isolated_container() as (container, label):
+                stage = "restore_compatibility"
+                runtime.update(ensure_empty(container, label))
+                runtime["pg_restore"] = postgres.client_release(
+                    "pg_restore", docker("exec", container, "pg_restore", "--version", timeout=5),
+                )
+                check_restore_compatibility(versions, runtime)
                 notify("isolated_ready", archive.name)
                 stage = "restore_stream"
                 restore_stream(container, label, archive, identity)
                 notify("restored", archive.name)
                 stage = "manifest_sql"
+                baseline = record.get("snapshot")
+                algorithm = baseline["algorithm"] if baseline else recovery_snapshot.ALGORITHM
                 actual = recovery_snapshot.parse_manifest(
-                    docker(*target_client(container), "-f", "-", input_text=recovery_snapshot.isolated_sql(), timeout=900),
+                    docker(*target_client(container), "-f", "-",
+                           input_text=recovery_snapshot.isolated_sql(algorithm), timeout=900),
+                    algorithm,
                 )
                 stage = "manifest_compare"
-                comparison, problems = recovery_snapshot.compare(record.get("snapshot"), actual, revision)
+                comparison, problems = recovery_snapshot.compare(baseline, actual, revision)
                 stage = "cleanup"
         report = {"status": ("failed" if problems else "matched" if comparison == "matched" else "validated"),
                   "comparison": comparison, "problems": problems, "isolated": actual}
@@ -359,16 +436,23 @@ def _verify(settings, folder, archive, record, notify):
         report["diagnostic"] = detail
         error = recovery.RecoveryError("restore_check", f"{STAGE_LABELS[detail['stage']]}で停止しました。",
                                        "同じ世代の .restore.json で工程・分類・終了コードを確認してください。")
+    if error is None and report["status"] == "failed":
+        error = recovery.RecoveryError("restore_mismatch", "隔離復元の照合で不一致または異常が見つかりました。",
+                                       "G580の同じ世代の .restore.json を確認してください。")
+        report["diagnostic"] = diagnostics.diagnostic("manifest_compare", None, "mismatch")
     if error:
-        report.update(error=error.code)
-    elif report["status"] == "failed":
-        report.update(error="restore_mismatch", diagnostic=diagnostics.diagnostic("manifest_compare", None, "mismatch"))
+        report["error"] = error.code
+    if versions:
+        report["archive_versions"] = versions
+    if runtime:
+        report["restore_versions"] = runtime
     recovery.save_operation(folder, record, recovery.RESTORE_SUFFIX, report)
     if error:
+        error.restore_diagnostic = {key: report[key] for key in
+                                    ("status", "error", "diagnostic", "previous_failure", "archive_versions",
+                                     "restore_versions")
+                                    if key in report}
         raise error
-    if report["status"] == "failed":
-        raise recovery.RecoveryError("restore_mismatch", "隔離復元の照合で不一致または異常が見つかりました。",
-                                     "G580の同じ世代の .restore.json を確認してください。")
     notify("restore_checked", archive.name)
     return RestoreResult(archive.name, report["status"])
 

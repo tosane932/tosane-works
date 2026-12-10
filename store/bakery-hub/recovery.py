@@ -21,6 +21,7 @@ import tempfile
 from zoneinfo import ZoneInfo
 
 import production_backup_guard as guard
+import recovery_postgres as postgres
 import recovery_snapshot
 
 
@@ -51,6 +52,8 @@ SELECT json_build_object(
     'address', host(inet_server_addr()),
     'port', inet_server_port(),
     'postgres_major', current_setting('server_version_num')::integer / 10000,
+    'server_version_num', current_setting('server_version_num')::integer,
+    'read_only', current_setting('transaction_read_only')::boolean,
     'revision', (SELECT version_num FROM public.alembic_version),
     'tls', (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()),
     'observed_at', statement_timestamp()
@@ -295,14 +298,49 @@ def live_identity(source, env):
                       "--dbname", f"service={source.service}", "-c", SOURCE_QUERY],
                      env=env, timeout=25)
         data = json.loads(output)
-        if (data["database"] != source.database or data["postgres_major"] != 18
+        version = postgres.server_release(data.pop("server_version_num"))
+        if (data["database"] != source.database or data["postgres_major"] != postgres.SUPPORTED_MAJOR
+                or postgres.release(version)[0] != data["postgres_major"] or data["read_only"] is not True
                 or data["tls"] is not True or not data["address"] or not data["port"]
                 or not data["revision"]):
             raise ValueError
-        return data
+        return data | {"postgres_version": version}
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-        raise RecoveryError("source_connection", "取得元のDB名・TLS・PG18・Alembicを確認できません。",
+        raise RecoveryError("source_connection", "取得元のDB名・読み取り専用・TLS・PG18・Alembicを確認できません。",
                             "Renderの稼働状況、G580の許可IP、CA証明書、DBの読み取り権限を確認してください。") from None
+
+
+def local_client_release(tool, *, env=None):
+    return postgres.client_release(tool, run([tool, "--version"], env=env, timeout=10))
+
+
+def capture_versions(source_version, env):
+    try:
+        versions = {tool: local_client_release(tool, env=env) for tool in ("psql", "pg_dump", "pg_restore")}
+        if any(postgres.release(versions[tool])[0] != postgres.SUPPORTED_MAJOR for tool in ("pg_dump", "pg_restore")):
+            raise ValueError
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RecoveryError("backup_client_version", "ローカルのPostgreSQLツールの版を確認できません。",
+                            "psqlの版と、pg_dump・pg_restore が18系であることを確認してください。") from None
+    if postgres.uses_legacy_attribute_dump(source_version, versions["pg_dump"]):
+        raise RecoveryError("backup_pg_attver",
+                            f"取得元 {source_version} と pg_dump {versions['pg_dump']} は既知の非互換があります。",
+                            "G580のpg_dumpを18.7以降の18系に更新・確認してから、新規取得をやり直してください。")
+    return versions
+
+
+def recorded_archive_versions(record):
+    before, after = record["before"], record["after"]
+    if "tools" not in record and all("postgres_version" not in item for item in (before, after)):
+        return {}  # Existing receipts have the original major-only schema.
+    source, tools = before["postgres_version"], record["tools"]
+    if (source != after["postgres_version"] or postgres.release(source)[0] != before["postgres_major"]
+            or not all(item.get("read_only") is True for item in (before, after))):
+        raise ValueError("Invalid PostgreSQL capture provenance")
+    postgres.release(tools["psql"])
+    if any(postgres.release(tools[tool])[0] != postgres.SUPPORTED_MAJOR for tool in ("pg_dump", "pg_restore")):
+        raise ValueError("Invalid recorded PostgreSQL client release")
+    return {"source_version": source, "pg_dump_version": tools["pg_dump"]}
 
 
 @contextmanager
@@ -324,6 +362,7 @@ def acquire(settings, folder, notify, expected_source=None):
             raise RecoveryError("source_changed", "画面表示後に承認済みの取得元が変わりました。",
                                 "表示を更新し、取得元のDBを確認してください。")
         before = live_identity(source, env)
+        tools = capture_versions(before["postgres_version"], env)
         notify("source_checked", None)
         start = now()
         try:
@@ -350,7 +389,7 @@ def acquire(settings, folder, notify, expected_source=None):
                                 "接続、保存先の権限・空き容量、pg_dump 18、age公開鍵を確認してください。") from None
         try:
             after = live_identity(source, env)
-            checks = ("database", "address", "port", "postgres_major", "revision")
+            checks = ("database", "address", "port", "postgres_major", "postgres_version", "revision")
             if any(before[key] != after[key] for key in checks):
                 raise ValueError
         except (RecoveryError, KeyError, ValueError):
@@ -359,7 +398,7 @@ def acquire(settings, folder, notify, expected_source=None):
     record = {"version": 1, "backup_id": archive.name, "size": int(size), "sha256": digest,
               "service": source.service, "host": source.host, "render_id": source.render_id,
               "approval_at": approved_at, "started_at": start, "finished_at": now(),
-              "before": before, "after": after, "snapshot": snapshot}
+              "before": before, "after": after, "tools": tools, "snapshot": snapshot}
     receipt = folder / (archive.name + RECORD_SUFFIX)
     try:
         save_private_json(receipt, record)
@@ -479,11 +518,14 @@ def usb_identity(usb):
         os.close(fd)
 
 
-def check_archive(archive, digest, identity, *, expected_source=None):
+def check_archive(archive, digest, identity, *, expected_source=None, expected_versions=None):
     command = [sys.executable, str(GUARD_SCRIPT), "verify-encrypted", "--identity-file", str(identity)]
     if expected_source:
         command.extend(["--expected-major", str(expected_source["postgres_major"]),
                         "--expected-database", expected_source["database"]])
+    if expected_versions:
+        command.extend(["--expected-source-version", expected_versions["source_version"],
+                        "--expected-pg-dump-version", expected_versions["pg_dump_version"]])
     run(command + ["--sha256", digest, str(archive)], timeout=900)
 
 
@@ -539,8 +581,9 @@ def verify_and_copy(settings, folder, archive, receipt, record, notify):
         with mounted_usb(settings.usb, folder) as usb:
             try:
                 with usb_identity(usb) as identity:
-                    check_archive(archive, record["sha256"], identity)
-            except (OSError, ValueError, subprocess.SubprocessError):
+                    check_archive(archive, record["sha256"], identity, expected_source=record["before"],
+                                  expected_versions=recorded_archive_versions(record))
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
                 raise RecoveryError("archive_verify", "原本のSHA-256または完全復号を確認できません。",
                                     "鍵ファイル、暗号文、pg_restore 18とageを確認してください。") from None
             notify("verified", archive.name)

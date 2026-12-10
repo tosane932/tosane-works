@@ -1,6 +1,7 @@
 """Run with RECOVERY_DESKTOP_SYNTHETIC_TEST=1 in a disposable X display."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 import os
 from threading import Event
 import time
@@ -142,3 +143,54 @@ def test_restore_requires_confirmation_and_reports_legacy_scope(setup, window, m
     assert calls == [(setup.settings, ARCHIVE, True)]
     assert window.status_text.get() == "隔離復元検証完了"
     assert "取得時点の比較記録はありません" in window.detail_text.get()
+
+
+def test_next_database_selection_persists_and_preserves_the_previous_archive(setup, window, tmp_path, monkeypatch):
+    old_source = approve(setup)
+    calls = fake_tools(setup, monkeypatch)
+    recovery.run_backup(setup.settings)
+    folder = setup.folder
+    archive, receipt, record = recovery.existing(folder, ARCHIVE)
+    recovery.save_operation(folder, record, recovery.RESTORE_SUFFIX, {"status": "matched"})
+    old_files = {path: path.read_bytes() for path in (setup.service, setup.settings.approval, archive, receipt)}
+
+    selected = replace(setup.settings, config=tmp_path / "next-database")
+    selected.config.mkdir(mode=0o700)
+    service = selected.config / "pg_service.conf"
+    service.write_bytes(setup.service.read_bytes().replace(b"bakery_test", b"bakery_next")
+                        .replace(b"dpg-synthetic-a", b"dpg-next-a"))
+    service.chmod(0o600)
+    (selected.config / "pgpass").touch(mode=0o600)
+    base = replace(setup.settings, config=tmp_path / "desktop-base")
+    monkeypatch.setattr(recovery.Settings, "for_g580",
+                        lambda config=None: selected if config else base)
+    monkeypatch.setattr(recovery_gui.filedialog, "askdirectory", lambda **kwargs: str(selected.config))
+    window.choose_button.invoke()
+    assert window.source_text.get() == "未承認・要確認"
+    assert window.backup_button.instate(["disabled"])
+    assert "承認済み" in window.detail_text.get()
+
+    new_source = recovery.inspect_source(selected, SERVICE)
+    recovery.approve_source(selected, new_source, new_source.database)
+    window.refresh()
+    monkeypatch.setattr(recovery_gui.messagebox, "askokcancel", lambda *args, **kwargs: True)
+    window.remember_button.invoke()
+    assert window.status_text.get() == "次回の設定を保存しました"
+    assert recovery.desktop_selection(base) == (selected, new_source)
+
+    reopened = recovery_gui.RecoveryWindow(recovery_gui.tk.Toplevel(window.root), *recovery.desktop_selection(base))
+    try:
+        assert reopened.source_text.get() == f"bakery_next（{SERVICE}）"
+        assert reopened.latest_text.get().endswith("JST") and reopened.usb_at_text.get().endswith("JST")
+        assert reopened.archive_text.get() == "取得済み ／ USB保存済み ／ 隔離復元・取得時点照合済み"
+        service.write_bytes(service.read_bytes().replace(b"dpg-next-a", b"dpg-newer-a"))
+        updated = recovery.inspect_source(selected, SERVICE)
+        recovery.approve_source(selected, updated, updated.database)
+        reopened.refresh(interactive=True)
+        assert reopened.backup_button.instate(["disabled"])
+        assert "前回保存した取得元から承認情報が変わりました" in reopened.detail_text.get()
+    finally:
+        reopened.close()
+    assert calls == ["identity", "acquire", "identity", "verify"]
+    assert recovery.approved_source(setup.settings) == old_source
+    assert {path: path.read_bytes() for path in old_files} == old_files

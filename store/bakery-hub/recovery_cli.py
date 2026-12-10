@@ -1,6 +1,7 @@
 """Bakery Hub Recovery の日本語コマンドライン。"""
 
 import argparse
+import json
 import sys
 
 import recovery
@@ -24,6 +25,7 @@ def main(argv=None):
     restore = commands.add_parser("verify-restore", help="選択世代を一時Docker DBに隔離復元して検証")
     restore.add_argument("backup_id")
     restore.add_argument("--confirm-backup-id", required=True, help="隔離復元を承認する世代ID")
+    restore.add_argument("--report-diagnostic", action="store_true", help="失敗時に今回の安全な診断JSONを表示")
     args = parser.parse_args(argv)
     try:
         settings = recovery.Settings.for_g580(args.config_dir)
@@ -50,6 +52,9 @@ def main(argv=None):
             print(f"バックアップ完了（{result.backup_id}）")
     except recovery.RecoveryError as error:
         print(f"{error} {error.remedy}", file=sys.stderr)
+        if args.command == "verify-restore" and args.report_diagnostic:
+            report = getattr(error, "restore_diagnostic", {"status": "failed", "error": error.code})
+            print(json.dumps(report, sort_keys=True), file=sys.stderr)
         if error.backup_id:
             print(f"原本はG580に保存されています。再開 → python3 recovery_cli.py resume {error.backup_id}",
                   file=sys.stderr)

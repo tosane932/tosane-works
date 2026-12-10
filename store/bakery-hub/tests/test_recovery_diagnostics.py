@@ -1,3 +1,4 @@
+import io
 import json
 import subprocess
 import sys
@@ -37,7 +38,8 @@ sys.exit(1)
     saved = diagnostics.diagnostic("restore_stream", caught.value, "unknown")
     assert saved == {"stage": "restore_stream", "category": "extension_unavailable", "commands": [
         {"tool": "age", "exit_code": 10, "category": "command_failed"},
-        {"tool": "pg_restore", "exit_code": 1, "category": "extension_unavailable"},
+        {"tool": "pg_restore", "exit_code": 1, "category": "extension_unavailable",
+         "context": {"reason": "extension_unavailable"}},
     ]}
     assert "secret" not in json.dumps(saved)
 
@@ -81,6 +83,50 @@ def test_restore_sqlstate_enriches_only_the_failed_restore_command():
         ],
     }
     assert diagnostics.restore_sql_failure(error, "SECRET") is error
+
+
+def test_backend_source_outside_the_allowlist_is_discarded():
+    error = diagnostics.CommandFailure(diagnostics.CommandStatus("pg_restore", 1, "sql_error"))
+    assert diagnostics.restore_sql_failure(error, "22023", "private_setting.c:200").commands[0].context is None
+    saved = diagnostics.restore_sql_failure(error, "22023", "guc.c:3204").commands[0]
+    assert saved.context == {"server_source": "guc.c:3204"}
+
+
+def test_archive_versions_exclude_database_name_and_version_suffix():
+    listing = b";    dbname: confidential\n;    Dumped from database version: 18.7 (fixture)\n" \
+              b";    Dumped by pg_dump version: 18.6 (fixture)\n"
+    assert diagnostics.archive_versions(listing) == {"source_version": "18.7", "pg_dump_version": "18.6"}
+
+
+@pytest.mark.parametrize(("message", "statement", "expected"), [
+    ('invalid value for parameter "TimeZone": "fixture-private-zone"',
+     "CREATE INDEX confidential ON fixture_table (fixture_function(1));",
+     {"operation": "create_index", "reason": "invalid_setting", "setting": "timezone"}),
+    ('invalid value for parameter "tenant.private": "fixture-private-value"',
+     "SET tenant.private = 'fixture-private-value';",
+     {"operation": "set_parameter", "reason": "invalid_setting"}),
+    ("setval: value 999 is out of bounds for sequence confidential (1..9)",
+     "SELECT pg_catalog.setval('confidential', 999, true);",
+     {"operation": "sequence_setval", "reason": "sequence_out_of_bounds", "function": "setval"}),
+    ("cannot get array length of a scalar",
+     "SELECT pg_catalog.jsonb_array_length('false'::jsonb);",
+     {"operation": "function_call", "reason": "invalid_json_argument", "function": "jsonb_array_length"}),
+])
+def test_restore_context_retains_only_known_operations(message, statement, expected):
+    stream = (f"pg_restore: from TOC entry 3359; 1259 12345 INDEX fixture_private_index confidential\n"
+              f"pg_restore: error: could not execute query: ERROR:  {message}\n"
+              f"DETAIL: confidential fixture-private-detail\n"
+              f"Command was: {statement}\n"
+              "SET timezone = 'fake unprefixed statement';\n"
+              "Command was: CREATE EXTENSION confidential;\n")
+    summary = diagnostics.StderrSummary("pg_restore")
+    summary.consume(io.BytesIO(stream.encode()))
+    error = diagnostics.CommandFailure(summary.result(1))
+    diagnostic = diagnostics.diagnostic("restore_stream", error, "unknown")
+    command, = diagnostic["commands"]
+    assert command["context"] == expected | {"toc_id": 3359, "toc_kind": "index"}
+    assert "fixture" not in json.dumps(diagnostic)
+    assert "confidential" not in json.dumps(diagnostic)
 
 
 def test_timeout_and_unrecognized_stderr_are_safe():
