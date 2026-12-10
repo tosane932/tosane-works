@@ -85,7 +85,7 @@ def build(font_path, output):
             story.append(p(block))
         def footer(c,doc):
             c.saveState();c.setFont('GuideJP',8);c.setFillColor(colors.HexColor('#444444'))
-            c.drawString(50,29,'Bakery Hub | システム教科書 | 2026-11-04 / 6f61e12')
+            c.drawString(50,29,'Bakery Hub | システム教科書 | 2026-12-10 / 76c0d73')
             c.drawRightString(A4[0]-50,29,str(doc.page));c.restoreState()
         output.parent.mkdir(parents=True,exist_ok=True)
         doc=Guide(str(output),pagesize=A4,leftMargin=50,rightMargin=50,topMargin=48,bottomMargin=52,title='Bakery Hub システム教科書',author='Bakery Hub')

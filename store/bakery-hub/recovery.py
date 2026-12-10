@@ -260,18 +260,24 @@ def remember_desktop_selection(base, settings, displayed):
 @contextmanager
 def approved_connection(settings):
     source, approved_at, record = _approved_profile(settings)
+    with service_connection(settings.config, source.service, record) as env:
+        yield source, approved_at, env
+
+
+@contextmanager
+def service_connection(directory, name, record):
     # この取得中だけ検証済みの設定を固定する。パスワードは既存の pgpass を使う。
     config = configparser.ConfigParser(interpolation=None)
-    config[source.service] = record
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=settings.config,
+    config[name] = record
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
                                      prefix=".recovery-service-") as service:
         # libpq のサービスファイルでは接続オプション名の直後に = が必要。
         config.write(service, space_around_delimiters=False)
         service.flush()
         env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
-        env.update(PGSERVICEFILE=service.name, PGPASSFILE=str(settings.config / "pgpass"),
+        env.update(PGSERVICEFILE=service.name, PGPASSFILE=str(directory / "pgpass"),
                    PGCONNECT_TIMEOUT="10", PGSSLROOTCERT="/etc/ssl/certs/ca-certificates.crt")
-        yield source, approved_at, env
+        yield env
 
 
 def run(command, *, env=None, timeout):

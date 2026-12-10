@@ -5,12 +5,76 @@ import json
 import sys
 
 import recovery
+import recovery_phase4
 import recovery_restore
 
 
 def show_progress(stage, backup_id):
     suffix = f"（{backup_id}）" if backup_id else ""
     print(recovery.PROGRESS[stage] + suffix, flush=True)
+
+
+def production_commands(commands):
+    production = commands.add_parser("production", help="将来の新規DBへの本番復元と切り替え")
+    actions = production.add_subparsers(dest="action", required=True)
+    register = actions.add_parser("register", help="復元先候補DBの専用設定を登録")
+    register.add_argument("directory")
+    register.add_argument("service")
+    prepare = actions.add_parser("prepare", help="候補DBと選んだ世代を読み取り検査")
+    prepare.add_argument("candidate_id")
+    prepare.add_argument("backup_id")
+    prepare.add_argument("--running-id", required=True, help="Dashboardで確認した現在のDBのRender ID")
+    prepare.add_argument("--mode", choices=("planned", "disaster"), required=True)
+    prepare.add_argument("--freeze-at", help="計画切り替えの書き込み停止開始時刻（タイムゾーン付きISO形式）")
+    for name, label in (("restore", "候補DBへの書き込みを明示承認"),
+                        ("resume", "復元結果を読み取りで確認"), ("status", "操作の進行状況を表示"),
+                        ("cutover", "Webサービスの接続変更・デプロイを別々に確認")):
+        action = actions.add_parser(name, help=label)
+        action.add_argument("operation_id")
+        if name == "cutover":
+            action.add_argument("step", choices=recovery_phase4.CUTOVER)
+            action.add_argument("--web-service")
+            action.add_argument("--commit")
+
+
+def production_main(settings, args):
+    def show(row):
+        for field, value in recovery_phase4.public_status(row).items():
+            if value is not None:
+                print(f"{field}　{value}")
+
+    def notify(stage):
+        print(recovery_phase4.PROGRESS[stage], flush=True)
+
+    if args.action == "register":
+        directory, candidate = recovery_phase4.candidate_preview(args.directory, args.service)
+        print(f"復元先候補　{candidate.database} ／ {candidate.host} ／ {candidate.render_id}")
+        print("Render Dashboardで新規DBのID・外部ホストを照合し、稼働中のDBと別であることを確認してください。")
+        recovery_phase4.register(settings, directory, candidate, confirmed_id=input("確認した候補のRender ID → ").strip())
+        print("候補の設定を登録しました。次は世代を選び、prepareで事前検査を行います。")
+        return 0
+    if args.action == "prepare":
+        row = recovery_phase4.prepare(settings, args.candidate_id, args.backup_id, running_id=args.running_id,
+                                      mode=args.mode, freeze_at=args.freeze_at, notify=notify)
+    elif args.action == "resume":
+        row = recovery_phase4.resume(args.operation_id, notify=notify)
+    else:
+        row = recovery_phase4.status(args.operation_id)
+        if args.action == "restore":
+            show(row)
+            print("続行すると表示した候補DBに書き込みます。候補の空状態と専用状態が保たれていることを確認してください。")
+            confirmation = recovery_phase4.confirm_restore_text(row)
+            entered = input(f"承認する場合は次の文字列を入力 → {confirmation}\n> ").strip()
+            row = recovery_phase4.execute(settings, args.operation_id, entered, notify=notify)
+        elif args.action == "cutover":
+            show(row)
+            print(recovery_phase4.CUTOVER_CHECK[args.step])
+            confirmation, _ = recovery_phase4.cutover_confirmation(row, args.step, args.web_service, args.commit)
+            entered = input(f"確認した場合は次の文字列を入力 → {confirmation}\n> ").strip()
+            row = recovery_phase4.cutover(settings, args.operation_id, args.step, entered,
+                                         service=args.web_service, commit=args.commit)
+    show(row)
+    return 1 if row["stage"] in {"mismatch", "restore_started", "restore_uncertain"} else 0
 
 
 def main(argv=None):
@@ -26,9 +90,12 @@ def main(argv=None):
     restore.add_argument("backup_id")
     restore.add_argument("--confirm-backup-id", required=True, help="隔離復元を承認する世代ID")
     restore.add_argument("--report-diagnostic", action="store_true", help="失敗時に今回の安全な診断JSONを表示")
+    production_commands(commands)
     args = parser.parse_args(argv)
     try:
         settings = recovery.Settings.for_g580(args.config_dir)
+        if args.command == "production":
+            return production_main(settings, args)
         if args.command == "approve-source":
             source = recovery.inspect_source(settings, args.service)
             print(f"取得元候補　DB名 {source.database} ／ Render ID {source.render_id}")

@@ -297,3 +297,7 @@ RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python -m pytest -q tests/test_rec
 同じ `84a387fb603c26c2a2c60bc16c717b40f7f60b57` に対するCIは合成環境で実施しました。通常pytestは1,568件合格・82件スキップ。別ジョブではバックアップ・診断77件、PostgreSQL・Docker 9件、Tkinter 4件が合格し、管理者セッションのPostgreSQL試験も合格しました。これらは上表の実機結果と別の実行です。 [Bakery Hub Tests](https://github.com/tosane932/tosane-works/actions/runs/48440463613) · [Admin session operations](https://github.com/tosane932/tosane-works/actions/runs/48440463728)
 
 統合の判定と次工程の仕様・試験基準は [Phase 4開発計画](bakery-hub-recovery-phase4-plan.md)に記載します。
+
+## Phase 4の操作
+
+DB5の継続利用中はこれまでどおり取得と隔離検証を使います。Phase 4の本番作業は、DB更新が必要になった時点で別途承認を得て行います。合成環境での試験は [Phase 4の運用・試験手順](bakery-hub-recovery-phase4.md)を参照してください。
