@@ -19,9 +19,9 @@ import recovery_snapshot
 IDENTITY = """
 SELECT jsonb_build_object(
     'database', current_database(),
-    'database_oid', oid,
+    'database_oid', oid::bigint,
     'role', current_user,
-    'role_oid', (SELECT oid FROM pg_roles WHERE rolname = current_user),
+    'role_oid', (SELECT oid::bigint FROM pg_roles WHERE rolname = current_user),
     'address', host(inet_server_addr()),
     'port', inet_server_port(),
     'version_num', current_setting('server_version_num')::int,
