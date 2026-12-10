@@ -9,6 +9,7 @@ import subprocess
 from threading import Thread
 
 import production_backup_guard as guard
+from recovery_postgres import archive_versions
 
 
 SQLSTATES = {
@@ -90,7 +91,6 @@ COMMAND_TYPES = (
     (rb"^copy\b", "copy_data"),
     (rb"^insert\b", "insert_data"),
 )
-ARCHIVE_VERSION = re.compile(rb"^;[ \t]*Dumped (from database|by pg_dump) version:[ \t]*([0-9]{1,3}(?:\.[0-9]{1,3}){0,2})(?=[ \t\r\n]|$)", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -204,11 +204,6 @@ def statement_context(statement):
         if re.match(prefix, command):
             return {"operation": operation}
     return {}
-
-
-def archive_versions(listing):
-    labels = {b"from database": "source_version", b"by pg_dump": "pg_dump_version"}
-    return {labels[origin]: version.decode("ascii") for origin, version in ARCHIVE_VERSION.findall(listing)}
 
 
 class RestoreContext:

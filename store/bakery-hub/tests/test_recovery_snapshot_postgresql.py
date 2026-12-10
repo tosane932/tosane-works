@@ -177,7 +177,10 @@ def acquired(tmp_path, monkeypatch, request):
         recipient = tmp_path / "recipient"
         recipient.write_bytes(subprocess.check_output(["age-keygen", "-y", str(identity)]))
         recipient.chmod(0o600)
-        if migrated:
+        if fixture_kind == "migrated_snapshot":
+            with recovery_snapshot.capture("snapshot_source", env, recovery.run) as (token, baseline):
+                archive, size, digest = guard.encrypted_backup("snapshot_source", SOURCE, SOURCE, True, recipient, token)
+        elif migrated:
             with monkeypatch.context() as backup_tool:
                 if fixture_kind == "migrated_legacy_dump":
                     # The old client connects only to this CI runner's synthetic source
@@ -200,7 +203,7 @@ def acquired(tmp_path, monkeypatch, request):
             baseline = None
         else:
             archive, size, digest, baseline = capture_with_concurrent_writes(env, recipient)
-        if baseline:
+        if baseline and tables is None:
             assert len(baseline["tables"]) == 7
         timestamp = recovery.now()
         source = {"database": SOURCE, "address": "192.0.2.18", "port": 5432,
@@ -211,6 +214,11 @@ def acquired(tmp_path, monkeypatch, request):
                   "finished_at": timestamp, "before": source, "after": source}
         if baseline:
             record["snapshot"] = baseline
+        if fixture_kind == "migrated_snapshot":
+            with connect(5432, SOURCE) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT current_setting('server_version_num')::integer")
+                source.update(postgres_version=recovery.postgres.server_release(cursor.fetchone()[0]), read_only=True)
+            record["tools"] = recovery.capture_versions(source["postgres_version"], env)
         recovery.save_private_json(folder / (archive.name + recovery.RECORD_SUFFIX), record)
         yield archive, folder, identity, record, tables
 
@@ -291,7 +299,7 @@ def offline_restore_settings(acquired, monkeypatch, tmp_path):
 
 @pytest.mark.skipif(os.environ.get("RECOVERY_DOCKER_SYNTHETIC_TEST") != "1", reason="requires local disposable Docker")
 @pytest.mark.parametrize(("acquired", "old_client"), [
-    ("minimal", False), ("migrated", False), ("migrated_legacy_dump", True),
+    ("minimal", False), ("migrated", False), ("migrated_snapshot", False), ("migrated_legacy_dump", True),
 ], indirect=["acquired"])
 def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_settings, old_client, monkeypatch):
     archive, folder, identity, record, tables = acquired
@@ -314,14 +322,22 @@ def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_
         assert b"pg_attver=" in schema
         with monkeypatch.context() as old_target:
             old_target.setattr(recovery_restore, "IMAGE", "postgres:18.6")
-            with pytest.raises(recovery.RecoveryError, match="隔離DBへの復元で停止"):
+            # Keep the actual database failure reproducible as well as checking
+            # that the operator workflow now stops before sending any SQL.
+            with recovery_restore.isolated_container() as (container, label):
+                with pytest.raises(recovery_diagnostics.CommandFailure) as raw_failure:
+                    recovery_restore.restore_stream(container, label, archive, identity)
+            failed_restore = next(item for item in raw_failure.value.commands if item.tool == "pg_restore")
+            assert failed_restore.sqlstate == "22023"
+            assert failed_restore.context["toc_kind"] == "table"
+            with pytest.raises(recovery.RecoveryError) as protected:
                 recovery_restore.restore_backup(offline_restore_settings, archive.name, confirmed=True)
         failure = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
+        assert protected.value.code == "restore_pg_attver"
         assert failure["archive_versions"] == {"pg_dump_version": "18.6", "source_version": "18.7"}
-        assert failure["diagnostic"]["stage"] == "restore_stream"
-        failed_restore = next(item for item in failure["diagnostic"]["commands"] if item["tool"] == "pg_restore")
-        assert failed_restore["sqlstate"] == "22023"
-        assert failed_restore["context"]["toc_kind"] == "table"
+        assert failure["diagnostic"]["stage"] == "restore_compatibility"
+        assert failure["diagnostic"]["commands"] == []
+        assert failure["restore_versions"]["server"] == "18.6"
         assert not recovery_restore.docker("container", "ls", "-aq", "--filter",
                                            f"label={recovery_restore.ACTIVITY_LABEL}")
 
@@ -331,16 +347,22 @@ def test_docker_restores_without_source_and_cleans_up(acquired, offline_restore_
                                                  notify=lambda stage, _: events.append(stage))
     except recovery.RecoveryError as error:
         pytest.fail(f"Synthetic isolated restore stopped at {events}: {error.code}")
-    assert result.status == ("validated" if tables else "matched")
+    comparison = "matched" if "snapshot" in record else "unavailable"
+    assert result.status == ("matched" if comparison == "matched" else "validated")
     assert events == ["archive_checked", "isolated_ready", "restored", "restore_checked"]
     saved = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
+    assert saved["comparison"] == comparison and saved["problems"] == []
+    assert saved["restore_versions"]["server"] == saved["restore_versions"]["pg_restore"] == "18.7"
     if tables:
-        assert saved["comparison"] == "unavailable"
         assert len(tables) >= 20
         assert {item["name"] for item in saved["isolated"]["tables"]} == tables
         rows = {item["name"]: item["rows"] for item in saved["isolated"]["tables"]}
         assert rows["register_price_history"] == rows["register_transactions"] == rows["register_transaction_lines"] == 1
         assert saved["isolated"]["revision"] == record["before"]["revision"]
+        if comparison == "matched":
+            assert saved["archive_versions"] == recovery.recorded_archive_versions(record)
+            assert record["snapshot"]["tables"] == saved["isolated"]["tables"]
+            assert record["snapshot"]["objects"] == saved["isolated"]["objects"]
     else:
         assert saved["comparison"] == "matched" and len(saved["isolated"]["tables"]) == 7
     assert not recovery_restore.docker("container", "ls", "-aq", "--filter",

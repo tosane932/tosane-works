@@ -80,7 +80,7 @@ def test_restore_checks_provenance_or_archive_before_creating_docker(setup, monk
 
         monkeypatch.setattr(recovery_restore, "verify_archive", damaged)
     recovery.save_private_json(receipt, record, replace=True)
-    monkeypatch.setattr(recovery_restore.guard, "client_major", lambda tool: 18)
+    monkeypatch.setattr(recovery, "local_client_release", lambda *args, **kw: "18.7")
     monkeypatch.setattr(recovery_restore, "require_memory", lambda: None)
     monkeypatch.setattr(recovery_restore, "docker", lambda *args: pytest.fail("Docker contacted before validation"))
     expected = {"version": "restore_version", "mismatch": "restore_source", "sha": "restore_archive"}
@@ -98,6 +98,25 @@ def test_refuses_active_swap(monkeypatch):
     monkeypatch.setattr(Path, "read_text", lambda path: paths[path])
     with pytest.raises(recovery.RecoveryError, match="スワップ"):
         recovery_restore.require_memory()
+
+
+@pytest.mark.parametrize(("source", "dump", "target", "blocked"), [
+    ("18.7", "18.6", "18.6", True),
+    ("18.8", "18.5", "18.6", True),
+    ("18.7", "18.6", "18.7", False),
+    ("18.8", "18.7", "18.7", False),
+    ("18.6", "18.7", "18.6", False),
+])
+def test_target_compatibility_rule_rejects_the_known_pg_attver_combination_only(source, dump, target, blocked):
+    record = {"source_version": source, "pg_dump_version": dump}
+    runtime = {"server": target, "pg_restore": "18.6"}
+    if blocked:
+        with pytest.raises(recovery.RecoveryError) as error:
+            recovery_restore.check_restore_compatibility(record, runtime)
+        assert error.value.code == "restore_pg_attver"
+        assert "18.7" in error.value.remedy
+    else:
+        recovery_restore.check_restore_compatibility(record, runtime)
 
 
 def test_cleanup_refuses_a_container_without_its_job_label(monkeypatch):
@@ -143,13 +162,18 @@ def test_failed_restore_report_keeps_precise_stage_and_exit_without_altering_ori
     archive = setup.folder / ARCHIVE
     original = archive.read_bytes()
     record = json.loads((setup.folder / (ARCHIVE + recovery.RECORD_SUFFIX)).read_text())
-    monkeypatch.setattr(recovery_restore, "verify_archive", lambda *args: None)
+    monkeypatch.setattr(recovery_restore, "verify_archive",
+                        lambda *args: {"source_version": "18.7", "pg_dump_version": "18.7"})
     monkeypatch.setattr(recovery_restore, "require_memory", lambda: None)
-    monkeypatch.setattr(recovery_restore.guard, "client_major", lambda tool: 18)
+    monkeypatch.setattr(recovery, "local_client_release", lambda *args, **kw: "18.7")
     monkeypatch.setattr(recovery_restore, "inspect_container", lambda *args: None)
-    monkeypatch.setattr(recovery_restore, "ensure_empty", lambda *args: None)
-    monkeypatch.setattr(recovery_restore, "docker",
-                        lambda *args: "sha256:" + "b" * 64 if args[0] == "image" else "c" * 64)
+    monkeypatch.setattr(recovery_restore, "ensure_empty", lambda *args: {"server": "18.7"})
+
+    def docker(*args, **kwargs):
+        return {"image": "sha256:" + "b" * 64, "run": "c" * 64,
+                "exec": "pg_restore (PostgreSQL) 18.7"}[args[0]]
+
+    monkeypatch.setattr(recovery_restore, "docker", docker)
 
     def stream(*args):
         raise diagnostics.CommandFailure(diagnostics.CommandStatus("pg_restore", 1, "extension_unavailable"))
@@ -168,7 +192,8 @@ def test_failed_restore_report_keeps_precise_stage_and_exit_without_altering_ori
     ]}
     assert saved["status"] == "failed"
     assert caught.value.restore_diagnostic == {k: saved[k] for k in
-                                              ("status", "error", "diagnostic", "previous_failure") if k in saved}
+                                              ("status", "error", "diagnostic", "previous_failure",
+                                               "archive_versions", "restore_versions") if k in saved}
     if cleanup_fails:
         assert saved["previous_failure"] == primary
         assert saved["diagnostic"]["stage"] == "cleanup"

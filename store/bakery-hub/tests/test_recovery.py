@@ -48,11 +48,12 @@ def approve(setup):
     return source
 
 
-def fake_tools(setup, monkeypatch, *, post_change=False):
+def fake_tools(setup, monkeypatch, *, post_change=False, source_number=180007, dump_version="18.7"):
     calls = []
     identity = {
         "database": "bakery_test", "address": "192.0.2.18", "port": 5432,
-        "postgres_major": 18, "revision": "synthetic", "tls": True,
+        "postgres_major": 18, "server_version_num": source_number, "read_only": True,
+        "revision": "synthetic", "tls": True,
         "observed_at": "2026-12-09T03:00:00+09:00",
     }
 
@@ -64,6 +65,9 @@ def fake_tools(setup, monkeypatch, *, post_change=False):
                                                 "sha256": "a" * 64}]}
 
     def run(command, *, env=None, timeout):
+        if command[-1] == "--version":
+            tool = command[0]
+            return f"{tool} (PostgreSQL) {dump_version if tool == 'pg_dump' else '18.6'} (synthetic)"
         if command[0] == "psql":
             calls.append("identity")
             assert "BEGIN READ ONLY" in command[-1]
@@ -90,6 +94,8 @@ def fake_tools(setup, monkeypatch, *, post_change=False):
         path = Path(command[-1])
         assert hashlib.sha256(path.read_bytes()).hexdigest() == command[-2]
         assert Path(command[4]).resolve() == setup.settings.usb / "keys" / recovery.IDENTITY_NAME
+        assert command[command.index("--expected-source-version") + 1] == recovery.postgres.server_release(source_number)
+        assert command[command.index("--expected-pg-dump-version") + 1] == dump_version
         return "PASS"
 
     @contextmanager
@@ -124,10 +130,33 @@ def test_one_usb_full_workflow_preserves_existing_key_and_backups(setup, monkeyp
         assert (setup.destination / name).read_bytes() == (setup.folder / name).read_bytes()
     record = json.loads((setup.folder / (ARCHIVE + recovery.RECORD_SUFFIX)).read_bytes())
     assert record["before"]["revision"] == record["after"]["revision"] == "synthetic"
+    assert record["before"]["postgres_version"] == record["after"]["postgres_version"] == "18.7"
+    assert record["before"]["read_only"] is True and record["after"]["read_only"] is True
+    assert record["tools"] == {"psql": "18.6", "pg_dump": "18.7", "pg_restore": "18.6"}
     assert record["render_id"] == "dpg-synthetic-a"
     assert old.read_bytes() == b"keep existing"
     assert key.read_bytes() == original_key
     assert not list(setup.settings.config.glob(".recovery-service-*"))
+
+
+def test_known_minor_mismatch_stops_before_snapshot_or_archive_creation(setup, monkeypatch):
+    approve(setup)
+    calls = fake_tools(setup, monkeypatch, dump_version="18.6")
+    monkeypatch.setattr(recovery.recovery_snapshot, "capture", lambda *a, **kw: pytest.fail("snapshot opened"))
+    with pytest.raises(recovery.RecoveryError) as error:
+        recovery.run_backup(setup.settings)
+    assert error.value.code == "backup_pg_attver"
+    assert "18.7" in error.value.remedy
+    assert calls == ["identity"]
+    assert not list(setup.folder.glob("*.dump.age"))
+    assert not list(setup.destination.iterdir())
+
+
+@pytest.mark.parametrize(("source_number", "dump_version"), [(180006, "18.7"), (180008, "18.7")])
+def test_other_same_major_minor_differences_can_capture(setup, monkeypatch, source_number, dump_version):
+    approve(setup)
+    fake_tools(setup, monkeypatch, source_number=source_number, dump_version=dump_version)
+    assert recovery.run_backup(setup.settings).backup_id == ARCHIVE
 
 
 def test_usb_absent_keeps_backup_and_resume_does_not_contact_source(setup, monkeypatch, capsys):

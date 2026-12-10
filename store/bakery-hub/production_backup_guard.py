@@ -18,6 +18,8 @@ import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import recovery_postgres
+
 
 SERVICE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}\Z")
 DATABASE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}\Z")
@@ -239,7 +241,7 @@ def encrypted_file_digest(path):
 
 
 def verify_encrypted_archive(path, identity_file, expected_sha256, *, expected_major=None, expected_database=None,
-                             pipe=pipe_commands):
+                             expected_versions=None, pipe=pipe_commands):
     if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ValueError("Expected SHA-256 must be a lowercase hex digest")
     identity_file = private_file(identity_file)
@@ -253,8 +255,8 @@ def verify_encrypted_archive(path, identity_file, expected_sha256, *, expected_m
     pipe(decrypt, ["pg_restore", "--file", os.devnull])
     # pg_restore --list may stop after the TOC. The first pass already checked
     # the entire authenticated age stream, so an early SIGPIPE here is normal.
-    listing = pipe(decrypt, ["pg_restore", "--list"], capture=True,
-                            allow_producer_early_exit=True).decode("utf-8", errors="replace")
+    listing_bytes = pipe(decrypt, ["pg_restore", "--list"], capture=True, allow_producer_early_exit=True)
+    listing = listing_bytes.decode("utf-8", errors="replace")
     if expected_major is not None:
         version = re.search(r"^;\s*Dumped from database version:\s*(\d+)\b", listing, re.MULTILINE)
         if not version or int(version[1]) != expected_major:
@@ -263,6 +265,8 @@ def verify_encrypted_archive(path, identity_file, expected_sha256, *, expected_m
         database = re.search(r"^;\s*dbname:\s*(\S+)\s*$", listing, re.MULTILINE)
         if not database or database[1] != expected_database:
             raise ArchiveValidationError("archive_database_mismatch", "Archive database differs from receipt")
+    if expected_versions and recovery_postgres.archive_versions(listing_bytes) != expected_versions:
+        raise ArchiveValidationError("archive_version_mismatch", "Archive releases differ from receipt")
     for entry in (" TABLE public datasets ", " TABLE public products ",
                   " TABLE public daily_sales ", " TABLE public alembic_version ",
                   " TABLE DATA public daily_sales "):
@@ -466,6 +470,8 @@ def main():
     verify.add_argument("--sha256", required=True)
     verify.add_argument("--expected-major", type=int)
     verify.add_argument("--expected-database")
+    verify.add_argument("--expected-source-version")
+    verify.add_argument("--expected-pg-dump-version")
     verify.add_argument("path")
     encrypted_restore = sub.add_parser("restore-encrypted-approved")
     for name in ("source-service", "source-database", "target-service", "target-database"):
@@ -504,9 +510,14 @@ def main():
             print(f"ENCRYPTED: {path}; size={size} bytes; SHA-256={digest}; "
                   "decryption and restore NOT TESTED")
         elif args.action == "verify-encrypted":
+            expected_versions = None
+            if args.expected_source_version or args.expected_pg_dump_version:
+                expected_versions = {"source_version": args.expected_source_version,
+                                     "pg_dump_version": args.expected_pg_dump_version}
             size, digest = verify_encrypted_archive(args.path, args.identity_file, args.sha256,
                                                     expected_major=args.expected_major,
-                                                    expected_database=args.expected_database)
+                                                    expected_database=args.expected_database,
+                                                    expected_versions=expected_versions)
             print(f"PASS: decrypted custom archive and complete stream; size={size}; "
                   f"encrypted SHA-256={digest}; restore NOT TESTED")
         elif args.action == "restore-encrypted-approved":

@@ -6,6 +6,8 @@ G580用CLIとTkinter画面で、暗号化取得、USB保存、隔離復元検証
 
 2026年12月9日 JST、利用者がPhase 2のPR #168／`5cebf1b6e6ff2a4ecb198cc9023f3efb0b5343a3` をG580の試験用worktreeで検証しました。GUIとアイコンの起動、承認済み設定の直接参照、取得と進捗・多重操作防止、USB未接続からの再開、完全復号、2世代の独立照合、取得前後の識別一致が合格しました。正式インストール、マージ、定期実行の有効化は未実施です。この実機報告はPhase 3の復元・同一スナップショット照合に先立つものです。
 
+2026年12月10日 JST追補。旧世代の隔離復元はG580で合格済みです。版の互換性対策と後半の試験手順は[PR #170](https://github.com/tosane932/tosane-works/pull/170) で管理します。旧世代の実機基準は `f8f3d74e23697b467c365c07bc6745b5f8f93245` です。
+
 ## 初回の準備
 
 - Python 3.12、`psql`・`pg_dump`・`pg_restore` の18系とageを使います。既存の暗号化USBを接続し、アンロックして従来の鍵とバックアップ保管先を使います。
@@ -57,23 +59,29 @@ python3 recovery_cli.py resume
 
 暗号化アーカイブと取得元記録を再読取で確認した後、G580に世代ごとの `.usb.json` を記録します。同じ内容なら既存コピーを再利用し、内容が異なる場合は上書きせず停止します。Phase 3の取得元記録は前後のDB識別・Alembicに加え、`pg_export_snapshot()` を保持しながら同じスナップショットで求めた比較記録を含みます。実バックアップ、識別記録、鍵、認証情報はGitHubへ置きません。
 
+新しい取得元記録の `before` と `after` には `postgres_version` と `read_only`、`tools` にはG580の `psql`・`pg_dump`・`pg_restore` のリリース番号が入ります。確認にはサーバーの `server_version_num` を使います。復号時にアーカイブの取得元・取得ツールの版と記録を照合します。旧世代は既存の記録とアーカイブヘッダーを照合して扱います。
+
+PostgreSQL 18.7以降の18系を `pg_dump` 18.6以前の18系で取得する組み合わせは、内部の列オプションがダンプに入る既知の問題があるため、新規取得を開始する前に止めます。既存の該当世代は18.7以降の18系を隔離復元先に用意します。この組み合わせ以外は修正版の違いだけで拒否せず、復元と整合性照合を行います。現行の取得・復元は18系が対象です。自動更新は行わず、利用者が更新する版を選びます。 [pg_dumpの公式仕様](https://www.postgresql.org/docs/18/app-pgdump.html)
+
 ## 隔離復元を検証する
 
 実データを使う試験は個別承認後に行います。USBを接続し、世代を選んで `隔離復元を検証` を押します。CLIは `verify-restore` に同じ世代IDを引数と `--confirm-backup-id` の両方で指定します。元DBの認証や現在の接続設定は不要です。取得元識別記録とSHA-256、完全復号が確認できた場合だけ一時DBを作成します。
 
 - 復元先はローカルDockerの `postgres:18.7`。ネットワーク・公開ポート・ホストのファイル共有なし、DBのデータ領域は512MiBのtmpfsです。初期化用と復元用のUnixソケット番号を分け、本起動したDBだけを確認します。スワップを止める前に `docker --host unix:///var/run/docker.sock pull postgres:18.7` でイメージを用意します。実行前に空きRAM768MiB以上とスワップ停止を確認します。アプリはスワップ設定やDocker設定を変えません。
-- 元DBと同じ18系を確認し、空の一時DBへ復号ストリームを流します。対象を動的に検出し、各表の行数・多重集合としてのデータSHA-256、制約、インデックス、トリガー、シーケンス、Alembic、外部キーとDatasetの孤児を検証します。外部テーブル、large object、時間範囲外部キーは照合できないため停止します。
+- アーカイブヘッダー、G580の `pg_restore`、空の一時DBの実サーバー版とコンテナ内の `pg_restore` を確認します。既知の非互換に該当する場合は復元SQLを送る前に止め、運用者向けの対処を表示します。結果の `archive_versions` と `restore_versions` に検証できた版と隔離イメージのIDを残します。対象を動的に検出し、各表の行数・多重集合としてのデータSHA-256、制約、インデックス、トリガー、シーケンス、Alembic、外部キーとDatasetの孤児を検証します。外部テーブル、large object、時間範囲外部キーは照合できないため停止します。
 - `隔離復元・取得時点照合済み` は新方式の取得時点と対象の全表・検証対象の構造が一致した状態です。旧世代の `隔離復元済み（元データ比較なし）` は内部整合性の結果です。シーケンスの動くカウンタはMVCCの対象外なので、復元した値を記録し、定義を比べます。権限・所有者、DB外のファイル、全PostgreSQLオブジェクトを完全比較したという意味ではありません。
 - GUIの結果と世代ごとの `.restore.json` を確認します。通常終了と異常終了の両方で今回のコンテナだけを後処理し、強制中断に備えて40分で停止する構成です。後処理を確認できなければエラーとなるため、既存のG580隔離復元手順でコンテナ停止・削除を確認してからスワップを戻してください。
 - 失敗時の `diagnostic` には `stage`（工程）、`category`（固定分類）、`commands`（ツール・終了コード・分類）を保存します。終了コードを得られないタイムアウトなどは `null` です。復元専用のPostgreSQL接続から対応するSQLSTATEを取り出せたときは、該当ツールに `sqlstate` を併記します。例として `extension_unavailable` は拡張機能の不足、`setting_unrecognized` は未対応の設定名、`foreign_key_violation` は外部キー制約違反を示します。分類できない場合は `sql_error` が残ることがあります。
 - 復元と後処理がともに失敗したときは `previous_failure` に先に失敗した工程も残します。標準エラーの原文、SQL、行データ、コマンド引数は診断記録に含めません。試験報告には診断欄だけを使い、検証ファイル全体はG580に保管します。
 - 自動検証の対象はRecovery形式の取得元識別記録がある世代です。それ以前の手動保存記録は[既存のオフライン復元手順](offline-encrypted-restore.md)を使用します。
 
-### SQLSTATE 22023の追加診断を1回で取得する
+### 旧世代の障害調査とG580合格記録
 
-2026年12月9日 JST、G580の旧世代の復元は `restore_stream / pg_restore / 1 / 22023` で停止しました。診断版 `c5e263e1e5d6d49610737dffb0493aaa9a1a03a0` で、PostgreSQL 18.7の取得元から `pg_dump 18.6` で取得した原本の目次219番に、内部の列オプション `pg_attver` が入っていることを読み取りで確認しました。18.6はこのオプションを拒否し、18.7は同じダンプを受理します。隔離復元先を18.7へ更新し、暗号化原本をそのまま再検証します。
+G580の旧世代の復元は `restore_stream / pg_restore / 1 / 22023` で停止しました。診断版 `c5e263e1e5d6d49610737dffb0493aaa9a1a03a0` でテーブル定義（目次219番）に絞り込み、定義だけを実機内で読み取りました。PostgreSQL 18.7の取得元から `pg_dump 18.6` で取得した暗号化原本に、内部列オプション `pg_attver` が含まれていました。18.6はこれを拒否します。隔離先を18.7に切り替え、CIでは同じ合成暗号化原本の18.6での失敗と18.7での復元・整合性検証の成功を再現しました。 [改修時のCI](https://github.com/tosane932/tosane-works/actions/runs/48316840170)
 
-今後18.7から新たにバックアップを取る前に、G580で `pg_dump --version` を確認して18.7のクライアントを使います。アーカイブには取得時に使った `pg_dump` の版が残るため、クライアント更新後も既存世代の診断に使えます。
+利用者の実機報告（2026年12月9日 23:01:08 JST、PR #170、`f8f3d74e23697b467c365c07bc6745b5f8f93245`）では、対象の `bakeryhub_20261209_145255_10e3decf33b5.dump.age` を変更せず復元しました。SHA-256、完全復号および29表の内部整合性が合格し、`status: validated`、`comparison: unavailable`、`problems: []` と記録されました。隔離コンテナの残留なし、スワップの再有効化、利用可能RAM 11GiBも確認済みです。29表はこの世代の実測値です。取得時点の元DBとの比較記録はこの世代にありません。
+
+### 隔離復元の失敗を診断する
 
 G580の試験用worktreeの `store/bakery-hub` で、USBをアンロックして実行します。空きRAMを確認し、既存手順でスワップ停止後、`swapon --show` に何も表示されない状態で最後の行を実行します。対象世代の確認と復元先の安全ガードはGUIと共通です。
 
@@ -145,6 +153,113 @@ PY
 ```
 
 次のDBでは、旧設定と世代を保持したまま新しい設定ディレクトリを登録し、CLIで取得元を照合・再承認してからGUIで選択します。期限や実稼働状態を表示する処理は、取得元の承認と実際の接続の表示に分けて拡張できます。本番復元、Render接続先の切り替え、期限照会は別工程です。
+
+## Phase 3後半のG580試験
+
+### Gitとデスクトップアイコンを読み取り確認する
+
+現在の作業ディレクトリで、ブランチ・コミット・未保存の変更・登録済みworktreeを確認します。`## HEAD (no branch)` はブランチから離れて特定コミットを使っている状態です。アイコンは `Exec` に記載された絶対パスのコードを起動します。リポジトリの起動例は `~/tosane-works/store/bakery-hub/recovery_gui.py` を参照します。既存アイコンの実際の参照先はG580で確認します。
+
+```bash
+git status --short --branch
+git log -1 --format='%H %s'
+git worktree list
+git rev-list --left-right --count main...f8f3d74e23697b467c365c07bc6745b5f8f93245
+find "$HOME/.local/share/applications" "$(xdg-user-dir DESKTOP)" -maxdepth 1 -iname '*bakery*.desktop' -print -exec grep -E '^(Exec|Path|TryExec)=' {} \;
+```
+
+2026年12月10日 JSTのGitHub確認では #167（取得）、#168（GUI）、#169（隔離復元・取得時点照合）がその順で `main` に入っています。#170はこれらを土台にした修正のドラフトです。G580のローカル `main`、登録済みworktree、アイコンは上記の出力で別途確認します。
+
+試験には作業コピーとは別の未使用パスを使います。以下の `FETCH_HEAD` が報告された検証コミットと一致し、`trial` が未使用のときだけ最後の行を実行します。既存のブランチ、未コミット差分、アイコンの起動先を触る必要はありません。
+
+```bash
+repo="$HOME/tosane-works"
+trial="$HOME/tosane-works-recovery-phase3-compat"
+git -C "$repo" fetch origin refs/pull/170/head
+git -C "$repo" rev-parse FETCH_HEAD
+git -C "$repo" worktree add --detach "$trial" FETCH_HEAD
+```
+
+### PostgreSQL 18.7クライアントの確認と更新
+
+まず実行中の3クライアントと、APTパッケージの導入元・候補を読み取ります。旧世代の記録から分かるのは取得当時の `pg_dump 18.6` です。現在のツールと導入元は実機の出力で確認します。 [Ubuntu向けPostgreSQL公式案内](https://www.postgresql.org/download/linux/ubuntu/)
+
+```bash
+psql --version
+pg_dump --version
+pg_restore --version
+dpkg-query -W postgresql-client-18 postgresql-client-common libpq5
+apt-cache policy postgresql-client-18 postgresql-client-common libpq5
+```
+
+既存の承認済みパッケージ配布元でLubuntu 24.04（noble）用18.7の完全なパッケージ版を確認し、更新をシミュレーションします。配布元が不明、18.7の候補がない、パッケージの削除・サーバーパッケージの追加や変更が出る場合は保留します。`libpq5` や `postgresql-client-common` の変更が必要な場合は、他の既存クライアントへの影響も含め承認時に確認します。
+
+```bash
+apt-cache madison postgresql-client-18
+read -r -p '確認した18.7の完全なパッケージ版: ' pg_client_release
+apt-get --simulate --no-install-recommends --no-remove install "postgresql-client-18=$pg_client_release"
+```
+
+パッケージ更新を明示承認した後、同じ端末でシミュレーションした版を指定します。導入後は実体の3バイナリを照合します。作業中のCLIでは承認済み18系のディレクトリをPATHの先頭で明示できます。
+
+```bash
+sudo apt-get --no-install-recommends --no-remove install "postgresql-client-18=$pg_client_release"
+/usr/lib/postgresql/18/bin/psql --version
+/usr/lib/postgresql/18/bin/pg_dump --version
+/usr/lib/postgresql/18/bin/pg_restore --version
+```
+
+### 承認後にDB5を取得し、取得時点と照合する
+
+実データの新規取得・隔離復元の個別承認後に実行します。DB5の承認済み設定ディレクトリを既存の場所から参照し、USBをアンロックします。取得の開始時と終了時にDB名、読み取り専用、TLS、版、Alembicを照合します。全表の比較記録と暗号化取得は同じスナップショットを使います。取得直後にG580原本と取得元記録を保全し、完全復号・SHA-256・USBの独立コピーと再読取照合まで確認します。
+
+```bash
+cd "$HOME/tosane-works-recovery-phase3-compat/store/bakery-hub"
+export PATH="/usr/lib/postgresql/18/bin:$PATH"
+read -r -p '既存のDB5承認済み設定ディレクトリ: ' db5_config
+python3 recovery_cli.py --config-dir "$db5_config" backup
+```
+
+出力の「バックアップ完了」と今回の世代IDを保存します。復元対象はそのIDを指定します。隔離イメージがローカルにないときは、運用者が事前に `docker --host unix:///var/run/docker.sock pull postgres:18.7` を実行します。先に利用可能RAMを確認し、スワップを止めてから隔離復元します。
+
+```bash
+read -r -p '今回取得したバックアップID: ' backup_id
+free -h
+sudo swapoff /swap.img
+swapon --show
+python3 recovery_cli.py verify-restore "$backup_id" --confirm-backup-id "$backup_id" --report-diagnostic
+```
+
+`/swap.img` がすでに停止中なら `swapoff` の行は省略します。`swapon --show` が空であることを確認してから復元を実行します。成功基準は `status: matched`、`comparison: matched`、`problems: []` です。復元結果のテーブル数は実際の構造から求めます。個別データや記録ファイル全体の代わりに、以下の集約結果を共有できます。
+
+```bash
+python3 - "$backup_id" <<'PY'
+import json
+import sys
+import production_backup_guard as guard
+import recovery
+
+folder = guard.backup_directory()
+_, _, record = recovery.existing(folder, sys.argv[1])
+saved = recovery.operation_record(folder, record, recovery.RESTORE_SUFFIX)
+if saved is None:
+    sys.exit("この世代の隔離復元記録を確認できません。")
+print(json.dumps({
+    "status": saved["status"],
+    "comparison": saved.get("comparison"),
+    "problems": saved.get("problems", []),
+    "tables": len(saved.get("isolated", {}).get("tables", [])),
+    "usb_verified": recovery.operation_record(folder, record, recovery.USB_SUFFIX) is not None,
+}, ensure_ascii=False))
+PY
+docker --host unix:///var/run/docker.sock ps -a --filter label=bakeryhub.recovery
+```
+
+コンテナの一覧に見出しだけが表示されたら、`sudo swapon /swap.img` で戻し、`swapon --show` を確認します。比較の対象は動的に検出した全表の指紋・行数、実装で検証する列・制約・インデックス・トリガー・シーケンス定義、および参照整合性です。照合結果の対象外はシーケンスの取得時点の可変値、所有者・権限、外部ファイル、未対応のDBオブジェクトです。未対応の表や参照構造を検出した場合は運用ガイドの隔離条件に従い停止します。
+
+### GUIと別DB設定の検証
+
+合成データ用のCIでは、旧設定と旧バックアップを保全しながら別の合成設定を選べることを確認します。承認前の取得ボタンの無効化、承認後の起動設定の保存・再起動、再承認による変更検知、取得・USB保存・取得時点照合の表示、日本語案内と多重操作防止を確認します。G580では隔離した試験設定を用意した場合にだけ確認します。実DB5の設定・保存済みデスクトップ設定は試験で上書きしません。実機の新規取得・照合、GUIと設定切り替えを含むPhase 3の完了判定後にPhase 4の計画へ進みます。
 
 定期実行は `ops/systemd/` のユーザー用設定例を使います。毎日20:30 JST。実機での設定と有効化には別途承認が必要です。停止中の予定はユーザータイマーの再起動時に拾います。USBが使えない日はG580側へ取得し、検証とUSB照合は保留します。鍵をUSBから移動したりアンロックを自動化したりする設定は必要ありません。
 
