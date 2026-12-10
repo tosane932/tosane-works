@@ -636,6 +636,10 @@ def run_backup(settings, *, resume=False, backup_id=None, notify=None, expected_
         with exclusive_backup(folder):
             if resume:
                 archive, receipt, record = existing(folder, backup_id)
+                if expected_source is not None and (approved_source(settings) != expected_source
+                        or record.get("render_id") != expected_source.render_id):
+                    raise RecoveryError("source_changed", "予定済みの取得元と原本の取得元が一致しません。",
+                                        "承認済み取得元とバックアップ世代を確認してください。")
             else:
                 archive, receipt, record = acquire(settings, folder, notify, expected_source)
             return verify_and_copy(settings, folder, archive, receipt, record, notify)

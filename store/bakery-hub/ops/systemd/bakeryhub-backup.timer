@@ -1,8 +1,9 @@
 [Unit]
-Description=Bakery Hub Recovery 毎日のバックアップ
+Description=Bakery Hub Recovery 予定時刻・USB再接続の確認
 
 [Timer]
-OnCalendar=*-*-* 20:30:00 Asia/Tokyo
+OnCalendar=*-*-* *:*:00 Asia/Tokyo
+AccuracySec=1s
 Persistent=true
 
 [Install]
