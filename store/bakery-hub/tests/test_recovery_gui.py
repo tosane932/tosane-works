@@ -12,6 +12,7 @@ import recovery
 import recovery_gui
 import recovery_restore
 from test_recovery import ARCHIVE, SERVICE, approve, fake_tools, setup
+from test_recovery_phase4 import CANDIDATE_ID, RUNNING_ID, scenario
 
 
 pytestmark = pytest.mark.skipif(os.environ.get("RECOVERY_DESKTOP_SYNTHETIC_TEST") != "1",
@@ -35,6 +36,43 @@ def wait_until(root, condition):
             pytest.fail("desktop worker did not complete")
         time.sleep(0.01)
     root.update()
+
+
+def test_production_window_displays_roles_and_requires_its_own_confirmation(scenario, monkeypatch):
+    from recovery_phase4_gui import ProductionWindow, production, simpledialog
+
+    settings = scenario[0].settings
+    root = recovery_gui.tk.Tk()
+    child = ProductionWindow(root, settings, (recovery_gui.INK, recovery_gui.AMBER, recovery_gui.RED))
+    try:
+        wait_until(root, lambda: not child.busy)
+        assert child.backup.get() == ARCHIVE
+        assert "bakery_test" in child.running.get()
+        assert child.restore_button.instate(["disabled"])
+        child.candidate.set(CANDIDATE_ID)
+        answers = iter([RUNNING_ID, scenario[4]["started_at"], None])
+        monkeypatch.setattr(simpledialog, "askstring", lambda *args, **kwargs: next(answers))
+        child.prepare_button.invoke()
+        wait_until(root, lambda: not child.busy)
+        assert child.row["stage"] == "prepared"
+        assert "復元先候補　bakery_future" in child.result.get()
+        child.restore_button.invoke()
+        assert scenario[3] == []
+        assert child.row["stage"] == "prepared"
+
+        monkeypatch.setattr(simpledialog, "askstring", lambda *args, **kwargs: production.confirm_restore_text(child.row))
+        child.restore_button.invoke()
+        assert child.restore_button.instate(["disabled"])
+        child.restore()
+        wait_until(root, lambda: not child.busy)
+        assert child.row["stage"] == "matched"
+        assert scenario[3] == ["restored"]
+        assert child.restore_button.instate(["disabled"])
+        assert "接続変更" in child.detail.get()
+    finally:
+        wait_until(root, lambda: not child.busy)
+        child.close()
+        root.destroy()
 
 
 def test_desktop_can_continue_the_same_archive_after_usb_is_connected(setup, window, monkeypatch):

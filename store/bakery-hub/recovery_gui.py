@@ -127,6 +127,8 @@ class RecoveryWindow:
             row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.restore_button = ttk.Button(actions, text="隔離復元を検証", command=self.start_restore)
         self.restore_button.grid(row=2, column=2, sticky="e", pady=(8, 0))
+        self.production_button = ttk.Button(actions, text="本番復元・切り替え…", command=self.open_production)
+        self.production_button.grid(row=3, column=2, sticky="e", pady=(8, 0))
 
         activity = tk.Frame(body, background=SURFACE, padx=16, pady=12)
         activity.grid(row=4, column=0, sticky="ew")
@@ -230,6 +232,13 @@ class RecoveryWindow:
         self.resume_choice.configure(state="readonly" if can_choose else "disabled")
         self.resume_button.configure(state="normal" if can_choose and self.usb_ready else "disabled")
         self.restore_button.configure(state="normal" if can_choose and self.usb_ready else "disabled")
+        self.production_button.configure(state="normal" if not self.busy and self.source else "disabled")
+
+    def open_production(self):
+        if not self.busy and self.source:
+            from recovery_phase4_gui import ProductionWindow
+            child = ProductionWindow(self.root, self.settings, (INK, AMBER, RED))
+            self.root.wait_window(child.root)
 
     def choose_config(self):
         if self.busy:
