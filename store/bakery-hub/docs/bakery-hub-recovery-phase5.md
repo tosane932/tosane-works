@@ -67,13 +67,14 @@ API連携は、後日承認された認証情報がすでに使えるときに�
 
 ```bash
 bakery_commit=706cdd7ba64492e34f6cc720ff75ca58845d87ba
-git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "$bakery_commit" &&
+{ git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "$bakery_commit" ||
+  git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "${bakery_source_ref:-refs/pull/174/head}"; } &&
   test "$(git -C "$bakery_repo" rev-parse --verify "${bakery_commit}^{commit}")" = "$bakery_commit" &&
   test -n "$bakery_trial" && test ! -e "$bakery_trial" && test ! -L "$bakery_trial" &&
   git -C "$bakery_repo" worktree add --detach "$bakery_trial" "$bakery_commit"
 ```
 
-コミット照合や移動に失敗した場合は、以降の試験を実行しません。次のコマンドは一時ディレクトリとモックを使う試験です。systemdの単体検証は登録・起動を行いません。
+直接取得が拒否された場合、検証コミットを含むPR参照からオブジェクトを取得します。別のPRやmainを取得元にする場合は、対応するGit参照を `bakery_source_ref` に指定します。照合とworktreeの作成には承認済みコミットを使い、コミット照合や移動に失敗した場合は以降の試験を実行しません。次のコマンドは一時ディレクトリとモックを使う試験です。systemdの単体検証は登録・起動を行いません。
 
 ```bash
 (

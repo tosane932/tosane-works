@@ -14,13 +14,14 @@ G580の通常のLinuxユーザーと既存の試験用Python環境を使いま�
 
 ```bash
 test -n "$bakery_review" &&
-  git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "$bakery_review" &&
+  { git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "$bakery_review" ||
+    git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "${bakery_review_ref:-refs/pull/174/head}"; } &&
   test "$(git -C "$bakery_repo" rev-parse --verify "${bakery_review}^{commit}")" = "$bakery_review" &&
   bakery_helper="$(mktemp)" &&
   git -C "$bakery_repo" show "${bakery_review}:store/bakery-hub/ops/phase5_synthetic_trial.py" > "$bakery_helper"
 ```
 
-取得と書き出しが成功した場合に進みます。手順のために既存worktreeのブランチやHEADを変更する操作はありません。
+直接取得が拒否された場合はPR参照からオブジェクトを取得します。別のPRやmainから取得する場合は対応するGit参照を `bakery_review_ref` に設定します。承認済みコミットを照合・指定した書き出しに成功してから進みます。既存worktreeのブランチやHEADを変更する操作はありません。
 
 ```bash
 git -C "$bakery_app" status --short --branch &&
