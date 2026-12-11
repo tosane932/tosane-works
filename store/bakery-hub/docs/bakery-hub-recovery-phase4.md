@@ -24,17 +24,22 @@ Phase 4の開発とG580合成試験を完了とします。同じ検証コミッ
 ```bash
 repo="$HOME/tosane-works"
 trial="$HOME/bakery-recovery-phase4-trial"
-git -C "$repo" fetch --no-tags origin refs/pull/172/head
-git -C "$repo" rev-parse FETCH_HEAD
-test "$(git -C "$repo" rev-parse FETCH_HEAD)" = 9d3687f05e0cb0ffa1739e588b41c426c1d47358 && test ! -e "$trial" && git -C "$repo" worktree add --detach "$trial" FETCH_HEAD
+phase4_commit=9d3687f05e0cb0ffa1739e588b41c426c1d47358
+git -C "$repo" fetch --no-tags --no-write-fetch-head origin "$phase4_commit" &&
+  test "$(git -C "$repo" rev-parse --verify "${phase4_commit}^{commit}")" = "$phase4_commit" &&
+  test ! -e "$trial" && test ! -L "$trial" &&
+  git -C "$repo" worktree add --detach "$trial" "$phase4_commit"
 ```
 
 目的は、復元の明示承認、候補DBの取り違え防止、書き込み開始済み・コミット不明時の再開、画面の操作を合成データで確かめることです。試験に必要なPython依存関係、Xvfb、Docker、age、PostgreSQL 18クライアントが使えることを事前に確認します。実機パッケージの更新が必要なら別途承認します。Tkinter試験は一時Xディスプレイを使用します。
 
 ```bash
-cd "$trial/store/bakery-hub"
-python3 -m pytest -q tests/test_recovery_phase4.py tests/test_recovery.py tests/test_recovery_restore.py
-RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py
+(
+  cd -- "$trial/store/bakery-hub" &&
+  test -n "$phase4_commit" && test "$(git rev-parse --verify HEAD)" = "$phase4_commit" &&
+  python3 -m pytest -q tests/test_recovery_phase4.py tests/test_recovery.py tests/test_recovery_restore.py &&
+  RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py
+)
 ```
 
 合格基準は失敗0件、Phase 1–3の既存テスト通過、本番復元ボタンの多重操作防止、承認がない場合の書き込み0回です。実PostgreSQLを使う合成Docker試験は、使い捨ての専用ランナーを使用します。既存PostgreSQLが使う `5432` や実データを持つ環境には接続しません。この試験はGitHub Actionsの `encrypted-backup` ジョブで再現できるため、G580で同じDocker試験を行う際は専用環境を準備してから実行します。実DB5の認証設定や実バックアップは使用しません。
