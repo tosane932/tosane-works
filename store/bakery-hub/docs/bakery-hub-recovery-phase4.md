@@ -25,11 +25,14 @@ Phase 4の開発とG580合成試験を完了とします。同じ検証コミッ
 repo="$HOME/tosane-works"
 trial="$HOME/bakery-recovery-phase4-trial"
 phase4_commit=9d3687f05e0cb0ffa1739e588b41c426c1d47358
-git -C "$repo" fetch --no-tags --no-write-fetch-head origin "$phase4_commit" &&
+{ git -C "$repo" fetch --no-tags --no-write-fetch-head origin "$phase4_commit" ||
+  git -C "$repo" fetch --no-tags --no-write-fetch-head origin refs/pull/172/head; } &&
   test "$(git -C "$repo" rev-parse --verify "${phase4_commit}^{commit}")" = "$phase4_commit" &&
   test ! -e "$trial" && test ! -L "$trial" &&
   git -C "$repo" worktree add --detach "$trial" "$phase4_commit"
 ```
+
+直接取得が拒否された場合は、PR参照からコミットのオブジェクトを取得します。照合とworktreeの作成には同じ承認済みコミットを使います。
 
 目的は、復元の明示承認、候補DBの取り違え防止、書き込み開始済み・コミット不明時の再開、画面の操作を合成データで確かめることです。試験に必要なPython依存関係、Xvfb、Docker、age、PostgreSQL 18クライアントが使えることを事前に確認します。実機パッケージの更新が必要なら別途承認します。Tkinter試験は一時Xディスプレイを使用します。
 
