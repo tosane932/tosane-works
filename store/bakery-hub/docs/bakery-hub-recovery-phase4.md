@@ -2,24 +2,47 @@
 
 2026年12月10日 JST。統合済みのPhase 3基準 `76c0d73c725745a1527627f3c0265f40d21f7d01`。DB5を引き続き運用し、実機では承認された試験だけを行います。将来の本番作業は、別途承認した候補DB・世代・対象Webサービスの組み合わせで実施します。 [設計・試験計画](bakery-hub-recovery-phase4-plan.md)
 
+## Phase 4の完了記録
+
+2026年12月10日 JST、利用者がLenovo G580で検証コミット `9d3687f05e0cb0ffa1739e588b41c426c1d47358` の合成試験を完了しました。実機から報告された合格数と終了時点の状態を記録します。
+
+| 項目 | G580の確認結果 |
+| --- | --- |
+| 機能・回帰試験 | 49件合格 |
+| GUI合成試験 | 5件合格 |
+| 合計 | 54件合格 |
+| 試験後のGit | 作業ツリーはクリーン。既存worktreeを保全 |
+| スワップ | 4GiB有効、使用量0B |
+| 既存デスクトップアイコン | 変更なし |
+
+Phase 4の開発とG580合成試験を完了とします。同じ検証コミットに対するGitHub Actionsの結果は実機報告と別に管理します。実際のRender DBへの復元・接続切り替えは未検証です。DB5を継続利用し、実環境での復元・移行は必要になった時点で個別承認を得ます。 [PR #172](https://github.com/tosane932/tosane-works/pull/172) · [Bakery Hub Tests](https://github.com/tosane932/tosane-works/actions/runs/48497850049) · [Admin session operations](https://github.com/tosane932/tosane-works/actions/runs/48497850053)
+
 ## G580の試験用worktree
 
-ドラフトPRの検証コミットを確認し、既存の作業ディレクトリとデスクトップアイコンは保全します。下の `<番号>` と検証コミットはレビュー報告の値を使います。`FETCH_HEAD` が合わない場合は中止してください。
+当時の検証を再現する場合は、PR #172の検証コミットを確認し、既存の作業ディレクトリとデスクトップアイコンを保全します。既存の試験用worktreeがある場合は確認済みコミットを指す作業コピーを使います。新しい試験用worktreeを用意する場合の手順を示します。
 
 ```bash
 repo="$HOME/tosane-works"
 trial="$HOME/bakery-recovery-phase4-trial"
-git -C "$repo" fetch origin refs/pull/<番号>/head
-git -C "$repo" rev-parse FETCH_HEAD
-git -C "$repo" worktree add --detach "$trial" FETCH_HEAD
+phase4_commit=9d3687f05e0cb0ffa1739e588b41c426c1d47358
+{ git -C "$repo" fetch --no-tags --no-write-fetch-head origin "$phase4_commit" ||
+  git -C "$repo" fetch --no-tags --no-write-fetch-head origin refs/pull/172/head; } &&
+  test "$(git -C "$repo" rev-parse --verify "${phase4_commit}^{commit}")" = "$phase4_commit" &&
+  test ! -e "$trial" && test ! -L "$trial" &&
+  git -C "$repo" worktree add --detach "$trial" "$phase4_commit"
 ```
+
+直接取得が拒否された場合は、PR参照からコミットのオブジェクトを取得します。照合とworktreeの作成には同じ承認済みコミットを使います。
 
 目的は、復元の明示承認、候補DBの取り違え防止、書き込み開始済み・コミット不明時の再開、画面の操作を合成データで確かめることです。試験に必要なPython依存関係、Xvfb、Docker、age、PostgreSQL 18クライアントが使えることを事前に確認します。実機パッケージの更新が必要なら別途承認します。Tkinter試験は一時Xディスプレイを使用します。
 
 ```bash
-cd "$trial/store/bakery-hub"
-python3 -m pytest -q tests/test_recovery_phase4.py tests/test_recovery.py tests/test_recovery_restore.py
-RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py
+(
+  cd -- "$trial/store/bakery-hub" &&
+  test -n "$phase4_commit" && test "$(git rev-parse --verify HEAD)" = "$phase4_commit" &&
+  python3 -m pytest -q tests/test_recovery_phase4.py tests/test_recovery.py tests/test_recovery_restore.py &&
+  RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py
+)
 ```
 
 合格基準は失敗0件、Phase 1–3の既存テスト通過、本番復元ボタンの多重操作防止、承認がない場合の書き込み0回です。実PostgreSQLを使う合成Docker試験は、使い捨ての専用ランナーを使用します。既存PostgreSQLが使う `5432` や実データを持つ環境には接続しません。この試験はGitHub Actionsの `encrypted-backup` ジョブで再現できるため、G580で同じDocker試験を行う際は専用環境を準備してから実行します。実DB5の認証設定や実バックアップは使用しません。
