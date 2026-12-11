@@ -10,33 +10,34 @@
 
 G580の通常のLinuxユーザーと既存の試験用Python環境を使います。試験対象のアプリディレクトリを `bakery_app`、合成試験済みの40桁コミットを `bakery_commit` として設定します。 `bakery_helper` は今回レビューする `ops/phase5_synthetic_trial.py` の絶対パスです。ヘルパーの取得を目的に、検証済みworktreeを別のコミットへ切り替える必要はありません。
 
-ヘルパーをレビュー用PRから取り出す場合は、`bakery_repo` に既存リポジトリのルート、`bakery_pr` にPR番号、`bakery_review` に報告された手順・ヘルパーのコミットを設定します。ここで照合するヘルパーのコミットは、試験対象のアプリのコミットと別の値でも構いません。
+ヘルパーを取得する場合は、`bakery_repo` に既存リポジトリの絶対パス、`bakery_review` に承認済みの手順・ヘルパーの40桁コミットを設定します。ヘルパーのコミットと、試験対象のアプリのコミットは別々に照合します。
 
 ```bash
-git -C "$bakery_repo" fetch --no-tags origin "refs/pull/$bakery_pr/head"
-git -C "$bakery_repo" rev-parse FETCH_HEAD
-bakery_helper="$(mktemp)"
-test "$(git -C "$bakery_repo" rev-parse FETCH_HEAD)" = "$bakery_review" && git -C "$bakery_repo" show "${bakery_review}:store/bakery-hub/ops/phase5_synthetic_trial.py" > "$bakery_helper"
+test -n "$bakery_review" &&
+  git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "$bakery_review" &&
+  test "$(git -C "$bakery_repo" rev-parse --verify "${bakery_review}^{commit}")" = "$bakery_review" &&
+  bakery_helper="$(mktemp)" &&
+  git -C "$bakery_repo" show "${bakery_review}:store/bakery-hub/ops/phase5_synthetic_trial.py" > "$bakery_helper"
 ```
 
 取得と書き出しが成功した場合に進みます。手順のために既存worktreeのブランチやHEADを変更する操作はありません。
 
 ```bash
-git -C "$bakery_app" status --short --branch
-git -C "$bakery_app" rev-parse HEAD
-git -C "$bakery_app" worktree list
-swapon --show
-free -h
+git -C "$bakery_app" status --short --branch &&
+  test -n "$bakery_commit" && test "$(git -C "$bakery_app" rev-parse --verify HEAD)" = "$bakery_commit" &&
+  git -C "$bakery_app" worktree list &&
+  swapon --show &&
+  free -h
 ```
 
 値を個人用記録に残します。Gitの差分がある、コミットが違う、スワップや試験前に照合する既存アイコンの状態が想定と違う場合は、登録へ進まず差分を確認します。設定や既存worktreeを変更して帳尻を合わせる作業は試験に含めません。
 
 ```bash
-bakery_stage="$(python3 "$bakery_helper" prepare --directory "$bakery_app" --commit "$bakery_commit" --python "$(command -v python3)")"
-test -n "$bakery_stage" && test -d "$bakery_stage"
-bakery_name="${bakery_stage##*/}"
-systemd-analyze --user verify "$bakery_stage/$bakery_name.service" "$bakery_stage/$bakery_name.timer"
-grep -E '^(WorkingDirectory|ExecStart|RestrictAddressFamilies)=' "$bakery_stage/$bakery_name.service"
+bakery_stage="$(python3 "$bakery_helper" prepare --directory "$bakery_app" --commit "$bakery_commit" --python "$(command -v python3)")" &&
+  test -n "$bakery_stage" && test -d "$bakery_stage" &&
+  bakery_name="${bakery_stage##*/}" &&
+  systemd-analyze --user verify "$bakery_stage/$bakery_name.service" "$bakery_stage/$bakery_name.timer" &&
+  grep -E '^(WorkingDirectory|ExecStart|RestrictAddressFamilies)=' "$bakery_stage/$bakery_name.service"
 ```
 
 エラー表示なし、`WorkingDirectory` が対象コミットのアプリディレクトリ、`ExecStart` が試験ヘルパーであることを確認します。この段階でユニットは未登録です。
@@ -102,9 +103,12 @@ systemctl --user list-timers --all "$bakery_name.timer"
 内部の状態遷移を再度見る場合は、承認済みworktreeのアプリディレクトリで次を実行します。
 
 ```bash
-cd "$bakery_app"
-python3 -m pytest -q tests/test_recovery_schedule.py
-RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py
+(
+  cd -- "$bakery_app" &&
+  test -n "$bakery_commit" && test "$(git rev-parse --verify HEAD)" = "$bakery_commit" &&
+  python3 -m pytest -q tests/test_recovery_schedule.py &&
+  RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py
+)
 ```
 
 合成試験のUSB接続状態はモックで切り替えます。実USBを取り外した取得、実USBへの保存、実データを伴う取得は別の試験です。

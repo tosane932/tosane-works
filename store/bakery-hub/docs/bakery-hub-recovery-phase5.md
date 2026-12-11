@@ -51,23 +51,38 @@ API連携は、後日承認された認証情報がすでに使えるときに�
 
 本番コードでは、共有ロックと永続化した日付で1日次枠を保護します。実機の毎分起動はサービスが呼ばれることを確認する試験です。追加した回帰試験は、分境界をまたいだ起動、処理の重なり、状態の再読み込みで、同じ日次枠の取得が1回になることを検証します。実データの定期取得、実USBへの保存、実Render APIとの接続、本番用タイマーの登録・有効化は未検証です。
 
-レビュー報告のPR番号とコミットを使い、新規の試験用worktreeを作ります。既存のworktreeやデスクトップアイコンはそのまま使えます。開始前に同名ディレクトリがないことと検証コミットを確認してください。
+### 最終改善版のG580合成検証
+
+2026年12月11日 JST、利用者が `706cdd7ba64492e34f6cc720ff75ca58845d87ba` を固定した新規worktreeで検証しました。機能・回帰75件（4.24秒）、GUI合成6件（3.80秒）が合格しました。合計81件、失敗・スキップとも0件、pytest合計8.04秒です。systemdユニットの構文検査にエラー表示はありませんでした。
+
+最初はPRで確認したコミットとローカルの共有取得結果が一致せず、worktreeの作成を中止しました。不一致の原因は未特定です。承認済みコミットを直接取得する手順に切り替え、正しいコミットで検証できました。
+
+試験後は検証用作業ツリーがクリーンで、Phase 4、Phase 5旧版、最終改善版のworktreeと検証コミットを保全しました。スワップ4GiB有効・使用量0B、関連するsystemdユニットとタイマーの登録は各0件、既存デスクトップアイコンの起動先と設定ディレクトリも保全しました。
+
+最終改善版での実機タイマー動作、実データの定期取得、その世代の実USB保存・独立照合・隔離復元、実Render API接続、実Render DBへの復元・接続切り替え、正式インストールと本番用タイマー有効化は未検証です。期限監視はまずDashboardで確認した期限の手動登録を使います。
+
+### 承認済みコミットで合成試験を再現する
+
+`bakery_repo` に既存リポジトリの絶対パス、`bakery_trial` にまだ存在しない検証専用worktreeの絶対パスを設定します。例の `bakery_commit` はこの実機報告のコミットです。別のコミットを検証するときは、承認済みの40桁SHAに置き換えてください。
 
 ```bash
-git -C "$HOME/tosane-works" status --short --branch
-git -C "$HOME/tosane-works" worktree list
-git -C "$HOME/tosane-works" fetch --no-tags origin "refs/pull/$bakery_pr/head"
-git -C "$HOME/tosane-works" rev-parse FETCH_HEAD
-test "$(git -C "$HOME/tosane-works" rev-parse FETCH_HEAD)" = "$bakery_commit" && git -C "$HOME/tosane-works" worktree add --detach "$HOME/bakery-recovery-phase5-trial" FETCH_HEAD
+bakery_commit=706cdd7ba64492e34f6cc720ff75ca58845d87ba
+git -C "$bakery_repo" fetch --no-tags --no-write-fetch-head origin "$bakery_commit" &&
+  test "$(git -C "$bakery_repo" rev-parse --verify "${bakery_commit}^{commit}")" = "$bakery_commit" &&
+  test -n "$bakery_trial" && test ! -e "$bakery_trial" && test ! -L "$bakery_trial" &&
+  git -C "$bakery_repo" worktree add --detach "$bakery_trial" "$bakery_commit"
 ```
 
-`bakery_pr` と `bakery_commit` は事前に報告の値を指定します。次のコマンドは一時ディレクトリとモックを使う試験です。systemdの単体検証は登録・起動を行いません。
+コミット照合や移動に失敗した場合は、以降の試験を実行しません。次のコマンドは一時ディレクトリとモックを使う試験です。systemdの単体検証は登録・起動を行いません。
 
 ```bash
-cd "$HOME/bakery-recovery-phase5-trial/store/bakery-hub"
-python3 -m pytest -q tests/test_recovery_schedule.py tests/test_recovery.py tests/test_recovery_restore.py tests/test_recovery_phase4.py
-RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py
-systemd-analyze verify ops/systemd/bakeryhub-backup.service ops/systemd/bakeryhub-backup.timer
+(
+  cd -- "$bakery_trial/store/bakery-hub" &&
+  test -n "$bakery_commit" && test "$(git rev-parse --verify HEAD)" = "$bakery_commit" &&
+  python3 -m pytest -q tests/test_recovery_schedule.py tests/test_recovery.py tests/test_recovery_restore.py tests/test_recovery_phase4.py &&
+  RECOVERY_DESKTOP_SYNTHETIC_TEST=1 xvfb-run -a python3 -m pytest -q tests/test_recovery_gui.py &&
+  systemd-analyze verify ops/systemd/bakeryhub-backup.service ops/systemd/bakeryhub-backup.timer
+)
 ```
 
 合格基準は失敗0件です。定期時刻の変更、停止期間の補完が1枠であること、手動ロックとの競合、原本の再利用、期限境界・APIタイムアウト・通知重複防止、GUIでの状態区別を確認します。PostgreSQL、Docker、TLSの合成統合試験は専用CI環境で実行します。
