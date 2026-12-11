@@ -38,6 +38,46 @@ def wait_until(root, condition):
     root.update()
 
 
+def test_schedule_window_keeps_deadline_source_visible_and_edits_local_settings(setup, monkeypatch):
+    import recovery_monitor as monitor
+    import recovery_schedule as schedule
+    import recovery_schedule_gui as gui
+
+    approve(setup)
+    root = recovery_gui.tk.Tk()
+    monkeypatch.setattr(schedule, "timer_status", lambda: "未確認")
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *args, **kwargs: True)
+    store = schedule.Store(setup.settings)
+    expiry = (schedule.moment() + schedule.timedelta(days=3)).isoformat()
+    monitor.manual(store, setup.settings, expiry)
+
+    def no_desktop(*args):
+        raise FileNotFoundError("simulated")
+
+    monitor.cycle(store, send=no_desktop)
+    child = gui.ScheduleWindow(root, setup.settings, setup.settings)
+    try:
+        wait_until(root, lambda: not child.busy)
+        assert "定期実行無効" in child.backup.get()
+        assert "重要" in child.expiry.get()
+        assert "Dashboardの手動登録" in child.expiry_text.get()
+        assert "現在の承認済みDB　bakery_test" in child.expiry_text.get()
+        assert "重要（デスクトップ通知失敗）" in child.notice_text.get()
+        child.enabled.set(True)
+        child.clock.set("19:45")
+        child.save_button.invoke()
+        wait_until(root, lambda: not child.busy)
+        assert store.config()["clock"] == "19:45"
+        assert "実行予定" in child.backup.get()
+        assert "隔離復元未検証" in child.backup_text.get()
+        assert "ユーザータイマー　未確認" in child.backup_text.get()
+        assert "Dashboardの手動登録" in child.expiry_text.get()
+    finally:
+        wait_until(root, lambda: not child.busy)
+        child.close()
+        root.destroy()
+
+
 def test_production_window_displays_roles_and_requires_its_own_confirmation(scenario, monkeypatch):
     from recovery_phase4_gui import ProductionWindow, production, simpledialog
 

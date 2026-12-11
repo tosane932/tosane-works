@@ -321,6 +321,9 @@ jobs:
           age --version
       - name: Targeted age streaming and safety tests only
         run: pytest tests/test_production_backup_guard.py tests/test_production_backup_offline.py tests/test_production_backup_encrypted_postgresql.py tests/test_recovery.py tests/test_recovery_restore.py tests/test_recovery_diagnostics.py tests/test_recovery_phase4.py -v
+      - name: Verify scheduled backups and Render deadline handling with synthetic fixtures
+        if: startsWith(github.head_ref, 'feature/bakery-hub-recovery-phase5')
+        run: pytest tests/test_recovery_schedule.py -v
       - name: Verify exported snapshots and disposable offline Docker restores
         if: startsWith(github.head_ref, 'feature/bakery-hub-recovery-')
         env:
@@ -331,7 +334,7 @@ jobs:
           docker pull postgres:18.7
           pytest tests/test_recovery_snapshot_postgresql.py -v
       - name: Verify approved restore and interrupted transaction with local TLS Docker
-        if: startsWith(github.head_ref, 'feature/bakery-hub-recovery-phase4')
+        if: startsWith(github.head_ref, 'feature/bakery-hub-recovery-phase4') || startsWith(github.head_ref, 'feature/bakery-hub-recovery-phase5')
         env:
           RECOVERY_DOCKER_SYNTHETIC_TEST: "1"
         run: pytest tests/test_recovery_phase4_postgresql.py -vs

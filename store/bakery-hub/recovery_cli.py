@@ -5,8 +5,10 @@ import json
 import sys
 
 import recovery
+import recovery_monitor
 import recovery_phase4
 import recovery_restore
+import recovery_schedule
 
 
 def show_progress(stage, backup_id):
@@ -77,6 +79,66 @@ def production_main(settings, args):
     return 1 if row["stage"] in {"mismatch", "restore_started", "restore_uncertain"} else 0
 
 
+def schedule_commands(commands):
+    scheduled = commands.add_parser("schedule", help="定期バックアップとDB期限を管理")
+    actions = scheduled.add_subparsers(dest="action", required=True)
+    config = actions.add_parser("configure", help="ローカルの定期設定を保存")
+    config.add_argument("--time", default=recovery_schedule.DEFAULT_TIME, metavar="HH:MM")
+    toggle = config.add_mutually_exclusive_group(required=True)
+    toggle.add_argument("--enable", action="store_true")
+    toggle.add_argument("--disable", action="store_true")
+    actions.add_parser("status", help="定期実行と期限の保存状況を表示")
+    actions.add_parser("history", help="直近20件のローカル実行履歴を表示")
+    actions.add_parser("tick", help="systemdから呼ぶ時刻判定と定期処理")
+    manual = actions.add_parser("expiry-manual", help="Dashboardで確認した日時を登録")
+    manual.add_argument("expires", metavar="有効期限（ISO日時・時差付き）")
+    actions.add_parser("check-expiry", help="承認済み取得元の期限を読み取り専用で再確認")
+
+
+def schedule_main(selected, args):
+    store = recovery_schedule.Store(recovery.Settings.for_g580())
+    if args.action == "tick":
+        if args.config_dir is not None:
+            print("定期実行は登録済みの設定を使用します。tickに --config-dir は指定できません。", file=sys.stderr)
+            return 1
+        outcome = recovery_monitor.cycle(store)
+        if outcome is not None:
+            print(recovery_schedule.STATUSES.get(outcome, "USB保存を再開・完了"))
+        return int(outcome in {"failed", "interrupted", "stopped"})
+    if args.action == "history":
+        print(json.dumps(store.history(), ensure_ascii=False))
+        return 0
+    if args.action == "configure":
+        try:
+            recovery_schedule.parse_time(args.time)
+        except ValueError:
+            print("24時間表記のHH:MMを指定してください。", file=sys.stderr)
+            return 1
+        store.configure(selected, args.time, args.enable)
+    if args.action in {"expiry-manual", "check-expiry"}:
+        source = recovery.approved_source(selected)
+        if args.action == "expiry-manual":
+            try:
+                recovery_monitor.manual(store, selected, args.expires)
+            except ValueError:
+                print("タイムゾーン付きの有効期限をISO形式で入力してください。", file=sys.stderr)
+                return 1
+        else:
+            with store.lock():
+                recovery_monitor.refresh(store, source, recovery_schedule.moment(), force=True)
+        info = recovery_monitor.status(store, source)
+        print(json.dumps(info, ensure_ascii=False))
+        return int(info["band"] == "unknown" or bool(info["api_problem"]))
+    plan = recovery_schedule.report(store)
+    plan["systemd"] = recovery_schedule.timer_status()
+    monitored = store.config().get("source")
+    if monitored:
+        plan["expiry"] = recovery_monitor.status(store, recovery.Source(**monitored))
+    plan["status"] = recovery_schedule.STATUSES[plan["status"]]
+    print(json.dumps(plan, ensure_ascii=False))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Bakery Hub Recovery — 店長の困りごとを、シンプルに解決。")
     parser.add_argument("--config-dir", metavar="ディレクトリ", help="既存の接続設定・取得元承認の保存先")
@@ -91,11 +153,19 @@ def main(argv=None):
     restore.add_argument("--confirm-backup-id", required=True, help="隔離復元を承認する世代ID")
     restore.add_argument("--report-diagnostic", action="store_true", help="失敗時に今回の安全な診断JSONを表示")
     production_commands(commands)
+    schedule_commands(commands)
     args = parser.parse_args(argv)
     try:
         settings = recovery.Settings.for_g580(args.config_dir)
         if args.command == "production":
             return production_main(settings, args)
+        if args.command == "schedule":
+            if args.config_dir is None and args.action in {"configure", "expiry-manual", "check-expiry"}:
+                settings, displayed = recovery.desktop_selection(settings)
+                if displayed is not None and recovery.approved_source(settings) != displayed:
+                    raise recovery.RecoveryError("source_changed", "保存後に承認済み取得元が変わりました。",
+                                                 "設定を照合し直してください。")
+            return schedule_main(settings, args)
         if args.command == "approve-source":
             source = recovery.inspect_source(settings, args.service)
             print(f"取得元候補　DB名 {source.database} ／ Render ID {source.render_id}")

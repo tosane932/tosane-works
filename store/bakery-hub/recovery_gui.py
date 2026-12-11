@@ -129,6 +129,8 @@ class RecoveryWindow:
         self.restore_button.grid(row=2, column=2, sticky="e", pady=(8, 0))
         self.production_button = ttk.Button(actions, text="本番復元・切り替え…", command=self.open_production)
         self.production_button.grid(row=3, column=2, sticky="e", pady=(8, 0))
+        self.schedule_button = ttk.Button(actions, text="定期バックアップ・DB期限…", command=self.open_schedule)
+        self.schedule_button.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         activity = tk.Frame(body, background=SURFACE, padx=16, pady=12)
         activity.grid(row=4, column=0, sticky="ew")
@@ -233,6 +235,14 @@ class RecoveryWindow:
         self.resume_button.configure(state="normal" if can_choose and self.usb_ready else "disabled")
         self.restore_button.configure(state="normal" if can_choose and self.usb_ready else "disabled")
         self.production_button.configure(state="normal" if not self.busy and self.source else "disabled")
+        self.schedule_button.configure(state="disabled" if self.busy else "normal")
+
+    def open_schedule(self):
+        if not self.busy:
+            from recovery_schedule_gui import ScheduleWindow
+            child = ScheduleWindow(self.root, recovery.Settings.for_g580(), self.settings)
+            child.root.grab_set()
+            self.root.wait_window(child.root)
 
     def open_production(self):
         if not self.busy and self.source:
